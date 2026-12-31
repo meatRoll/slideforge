@@ -111,7 +111,7 @@ selection box — exactly as the source.
 - **z-order contiguity**: a group's members must be consecutive in the flat
   `elements` array (the OOXML source is contiguous, so convert preserves this).
   Non-contiguous membership is not reconstructed as a single group.
-- **Unrepresentable children**: a group containing charts/tables (not yet
+- **Unrepresentable children**: a group containing charts (not yet
   supported) keeps the group but drops those children (still skipped).
 - **Orphan nested groups**: a nested group whose parent was skipped
   (degenerate) has no parent span to nest into; its members fall back to flat

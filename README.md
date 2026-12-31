@@ -85,7 +85,7 @@ cargo run -- build tests/fixtures/buildable/buildable.pptd --output out.pptx
 cargo run -- convert 公司模板.pptx ./converted && cargo run -- build ./converted/deck.pptd --output roundtrip.pptx
 ```
 
-`convert` 提取 layer（母版→布局→页面自底向上烘焙）、文本框/形状/连线/图片/图标、主题色与尺寸，并把自定义几何（custGeom）的 guide 公式求值后写成 SVG path；母版/版式写入 `Presentation.layouts`（布局扩展），`<p:grpSp>` 组合以组合扩展重建而非拍平。**不支持的元素不会静默丢弃**：图表、表格等会在报告里逐项列出（页号 + 元素名 + 原因），转换照常成功。
+`convert` 提取 layer（母版→布局→页面自底向上烘焙）、文本框/形状/连线/图片/图标/原生表格、主题色与尺寸，并把自定义几何（custGeom）的 guide 公式求值后写成 SVG path；母版/版式写入 `Presentation.layouts`（布局扩展），`<p:grpSp>` 组合以组合扩展重建而非拍平。**不支持的元素不会静默丢弃**：图表等会在报告里逐项列出（页号 + 元素名 + 原因），转换照常成功。
 
 **`.sync.hash` 同步记录与覆写守卫**：项目目录只有一个旁车文件 `.sync.hash`，每两行一条记录（hash + 路径），记的是“本项目上次合法写入某文件时它的 hash”——`convert` 记它转换的源，`build` 记它写出的产物，**写入即记账**，无需旗标。之后对同一文件再 `convert`，若实时哈希未变则跳过（“unchanged → skipped convert”）。`build` 对已存在的输出文件强制验明正身：实时计算其哈希与记录比对，一致才允许覆盖；被外部改过、或无记录无法担保，一律拒绝构建（退出码 2）并提示先 `convert` 吸收——**build 绝不静默覆盖它无法担保的文件**，这是「就地编辑已有 PPTX」流程的安全网。
 
@@ -100,7 +100,7 @@ cargo run -- convert 公司模板.pptx ./converted && cargo run -- build ./conve
 - shape 阴影（`a:outerShdw` / `a:innerShdw`，含 `scale` 与 `inner` 扩展）
 - 页/版式背景的图片填充（`Fill::Image` → `a:blipFill`）；形状级图片填充仍报 not-supported
 - 图片 `contain` / `cover` 裁剪：按嗅探的 PNG/JPEG 尺寸计算 `a:srcRect`
-- table / chart 仍报明确的 not-supported 错误（见路线图）
+- 原生可编辑表格，支持行列尺寸、合并单元格、主题表格样式和单元格格式
 
 ## 路线图
 
@@ -119,7 +119,8 @@ cargo run -- convert 公司模板.pptx ./converted && cargo run -- build ./conve
     - [x] 富文本标签 → run 拆分（`<p>`/`<span>`/`<strong>`/`<em>`）
     - [x] shape 阴影（`a:outerShdw`/`a:innerShdw`）
     - [x] 页/版式背景图片填充（`a:blipFill`）
-    - [ ] table / chart 元素、notes / animations
+    - [x] 原生表格 `table`（构建与反向转换）
+    - [ ] chart 元素、notes / animations
 - [x] OPC 打包（`zip` crate），产出可编辑 .pptx
 - [x] pptx → pptd 反向解析（`slideforge convert`）：母版/版式烘焙进 layouts、组合重建、custGeom → SVG path、`.sync.hash` 同步记录与覆写守卫
 - [x] agent 技能 `skill/slideforge-ppt/`（五平台预编译二进制 + 设计系统参考）与 `v*` tag 触发的多平台 release workflow

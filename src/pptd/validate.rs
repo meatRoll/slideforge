@@ -267,28 +267,17 @@ fn validate_table(
     );
     check_ratios(&table.row_heights, "rowHeights", page_idx, out, element_id);
 
-    let columns = table.column_widths.len();
-    if table.rows.len() != table.row_heights.len() {
-        diag(
-            out,
-            page_idx,
-            format!(
-                "table `{element_id}` has {} rows of data but {} rowHeights",
-                table.rows.len(),
-                table.row_heights.len()
-            ),
-        );
+    if let Err(reason) = super::table::cell_grid(table) {
+        diag(out, page_idx, format!("table `{element_id}` {reason}"));
     }
-    for (row_idx, row) in table.rows.iter().enumerate() {
-        if row.len() > columns {
-            diag(
-                out,
+    for (row, cells) in table.rows.iter().enumerate() {
+        for cell in cells {
+            check_text_style_ref(
+                theme,
+                cell.text_style.as_deref(),
                 page_idx,
-                format!(
-                    "table `{element_id}` row {row_idx} has {} cells but the table only has \
-                     {columns} columns (merged cells should be omitted)",
-                    row.len()
-                ),
+                out,
+                format!("table `{element_id}` row {}", row + 1),
             );
         }
     }

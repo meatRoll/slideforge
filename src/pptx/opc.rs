@@ -36,6 +36,8 @@ pub mod rel_kind {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
     pub const THEME: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+    pub const TABLE_STYLES: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles";
     pub const IMAGE: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
     pub const MEDIA: &str = "http://schemas.microsoft.com/office/2007/relationships/media";

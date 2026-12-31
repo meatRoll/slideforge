@@ -31,6 +31,15 @@ pub struct Presentation {
     /// [`Page::layout`]. See `docs/pptd-layout-extension.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layouts: Option<HashMap<String, LayoutDef>>,
+    /// Source OOXML theme font scheme, including script-specific fallbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_font_scheme: Option<String>,
+    /// Source OOXML presentation-wide paragraph defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_default_text_style: Option<String>,
+    /// Source OOXML table style catalogue and its default style ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_table_styles: Option<String>,
     /// Relative paths to the page files, e.g. `pages/1_cover.page`.
     pub pages: Vec<String>,
 }

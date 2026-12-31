@@ -78,6 +78,7 @@ adds:
 | field | type | meaning |
 |---|---|---|
 | `marginLeft` / `marginRight` / `marginBottom` | `number?` | Box insets (px); canonical only has `marginTop`. Written to `a:bodyPr lIns`/`rIns`/`bIns`. |
+| `pptxInheritInsets` | `boolean?` | When `true`, unspecified text box insets are omitted from `a:bodyPr` so the presentation app applies its defaults. `convert` sets this when the source omits an inset. The PPTD default is `false`, which emits zero for unspecified insets. |
 | `autofit` | `"fit_shape"` / `"fit_text"` / `"fixed"?` | Auto-fit mode: `fit_shape` → `a:spAutoFit` (resize shape to text), `fit_text` → `a:normAutofit` (shrink font to box), `fixed` → `a:noAutofit`. |
 | `bulletChar` | `string?` | List bullet glyph (e.g. `•`); absent → no bullet. |
 | `bulletFont` | `string?` | Bullet typeface (e.g. `Arial`). |

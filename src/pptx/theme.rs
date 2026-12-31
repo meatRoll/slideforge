@@ -185,6 +185,13 @@ pub fn build_color_slots(theme: Option<&Theme>) -> ColorSlots {
 
 /// Render `ppt/theme/theme1.xml` from the presentation theme.
 pub fn theme_xml(theme: Option<&Theme>) -> String {
+    theme_xml_with_font_scheme(theme, None)
+}
+
+pub(super) fn theme_xml_with_font_scheme(
+    theme: Option<&Theme>,
+    font_scheme: Option<&str>,
+) -> String {
     let slots = build_color_slots(theme);
     let (latin, ea) = default_fonts(theme);
 
@@ -215,10 +222,14 @@ pub fn theme_xml(theme: Option<&Theme>) -> String {
     x.end("a:clrScheme");
 
     // fontScheme
-    x.start("a:fontScheme", &[("name", "SlideForge")]);
-    emit_font_scheme(&mut x, "a:majorFont", &latin, &ea);
-    emit_font_scheme(&mut x, "a:minorFont", &latin, &ea);
-    x.end("a:fontScheme");
+    if let Some(font_scheme) = font_scheme {
+        x.append_fragment(font_scheme);
+    } else {
+        x.start("a:fontScheme", &[("name", "SlideForge")]);
+        emit_font_scheme(&mut x, "a:majorFont", &latin, &ea);
+        emit_font_scheme(&mut x, "a:minorFont", &latin, &ea);
+        x.end("a:fontScheme");
+    }
 
     // fmtScheme: standard Office default (fills / lines / effects / backgrounds).
     x.start("a:fmtScheme", &[("name", "SlideForge")]);
@@ -322,6 +333,10 @@ pub fn default_fonts(theme: Option<&Theme>) -> (String, String) {
         return match font {
             FontFamily::Single(name) => (name.clone(), name),
             FontFamily::Bilingual { latin, ea } => (latin, ea),
+            FontFamily::Slots { slots } => (
+                slots.latin.unwrap_or_default(),
+                slots.ea.unwrap_or_default(),
+            ),
         };
     }
     ("MiSans".to_owned(), "MiSans".to_owned())

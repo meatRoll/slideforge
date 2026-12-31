@@ -12,6 +12,7 @@ pub mod elements;
 pub mod layout;
 pub mod parser;
 pub mod shared;
+pub(crate) mod table;
 pub mod theme;
 pub mod validate;
 

@@ -79,6 +79,18 @@ pub enum FontFamily {
     Single(String),
     /// Explicit Latin and East Asian families.
     Bilingual { latin: String, ea: String },
+    /// Imported OOXML font slots. Missing slots inherit from the presentation.
+    Slots { slots: FontSlots },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FontSlots {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ea: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs: Option<String>,
 }
 
 /// Horizontal text alignment.
@@ -165,12 +177,24 @@ pub struct Border {
 pub enum BorderSpec {
     /// `null`: no border on any of the four sides (explicit clear).
     Clear,
-    /// One border on all four sides.
-    Uniform(Border),
     /// `[top-bottom, left-right]`.
     VerticalHorizontal([Option<Border>; 2]),
     /// `[top, right, bottom, left]` (clockwise).
     Clockwise([Option<Border>; 4]),
+    /// One border on all four sides. Try after the array forms because
+    /// Serde can also deserialize a struct from a sequence.
+    Uniform(Border),
+}
+
+pub(super) fn deserialize_cell_border<'de, D>(
+    deserializer: D,
+) -> Result<Option<BorderSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // This is called only for a present key. An explicit null clears inherited borders.
+    Option::<BorderSpec>::deserialize(deserializer)
+        .map(|border| Some(border.unwrap_or(BorderSpec::Clear)))
 }
 
 /// A drop shadow.

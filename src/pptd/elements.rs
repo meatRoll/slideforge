@@ -211,6 +211,9 @@ pub struct TextContent {
     pub margin_right: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin_bottom: Option<f64>,
+    /// Leave unspecified text box insets to OOXML defaults on rebuild.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pptx_inherit_insets: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autofit: Option<TextAutofit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,10 +447,23 @@ pub struct Cell {
     pub margin_top: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::shared::deserialize_cell_border"
+    )]
     pub border: Option<super::shared::BorderSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Alignment>,
+    /// SlideForge extension: cell insets in px, ordered [top, right, bottom, left].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_insets: Option<[f64; 4]>,
+    /// Explicit transparent fill overriding a native table style.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pptx_no_fill: bool,
+    /// Native table border sides inherited from the style [top, right, bottom, left].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_inherited_borders: Option<[bool; 4]>,
     /// Merge range; covered cells are omitted from the `rows` array.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_span: Option<u32>,
@@ -470,6 +486,9 @@ pub struct Table {
     /// `$key` reference or inline table style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TableStyleRef>,
+    /// Source OOXML table style and row/column banding flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_table_properties: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

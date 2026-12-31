@@ -17,6 +17,7 @@ pub mod opc;
 pub mod package;
 pub mod render;
 pub mod svg_path;
+mod table;
 pub mod theme;
 pub mod writer;
 pub mod xml;

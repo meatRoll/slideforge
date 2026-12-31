@@ -19,6 +19,33 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// Serialize a parsed source element without an XML declaration so it can be
+/// placed inside another OOXML part.
+pub(super) fn fragment(element: &xmltree::Element) -> crate::Result<String> {
+    let mut bytes = Vec::new();
+    let options = xmltree::EmitterConfig::new().write_document_declaration(false);
+    element
+        .write_with_config(&mut bytes, options)
+        .map_err(|err| crate::Error::Invalid(format!("write OOXML {}: {err}", element.name)))?;
+    String::from_utf8(bytes)
+        .map_err(|err| crate::Error::Invalid(format!("encode OOXML {}: {err}", element.name)))
+}
+
+pub(super) fn parse_fragment(
+    input: &str,
+    namespace: &str,
+    name: &str,
+) -> crate::Result<xmltree::Element> {
+    let element = xmltree::Element::parse(input.as_bytes())
+        .map_err(|err| crate::Error::Invalid(format!("parse OOXML {name}: {err}")))?;
+    if element.name != name || element.namespace.as_deref() != Some(namespace) {
+        return Err(crate::Error::Invalid(format!(
+            "expected OOXML {name} in {namespace}"
+        )));
+    }
+    Ok(element)
+}
+
 /// A minimal XML writer producing one document (with prolog) in memory.
 #[derive(Debug, Default)]
 pub struct Xml {
@@ -106,6 +133,13 @@ impl Xml {
         self.buf.push_str("</");
         self.buf.push_str(name);
         self.buf.push_str(">\n");
+    }
+
+    /// Append a serialized OOXML element prepared by `fragment`.
+    pub(super) fn append_fragment(&mut self, fragment: &str) {
+        self.write_indent();
+        self.buf.push_str(fragment);
+        self.buf.push('\n');
     }
 
     /// Emit the document and return the final string.

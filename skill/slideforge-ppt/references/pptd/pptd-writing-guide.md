@@ -82,10 +82,10 @@ cargo run -- convert 某模板.pptx ./converted
 | `image` 图片 | ✅ | ✅ | ✅ |
 | `video` / `audio` 嵌入媒体 | ✅ | ✅（需 poster 海报帧） | ✅（p:pic+videoFile/audioFile） |
 | `icon`（Font Awesome 6.7.2 内嵌实心子集） | ✅ | ✅ | ✅ |
-| `table` 表格 | ✅ | ❌ `not supported yet` | ⚠️ 视元素而定，可能 skip |
+| `table` 表格 | ✅ | ✅（原生可编辑表格） | ✅（保留合并格与直接设置的单元格格式） |
 | `chart` 图表 | ⚠️ 仅 5 类 series | ❌ `not supported yet` | skip |
 | 主题 `colors` / `textStyles` | ✅ | ✅（显式落盘） | ✅ |
-| 主题 `tableStyles` | ✅ | ❌（依赖 table） | — |
+| 主题 `tableStyles` | ✅ | ✅（解析后写入单元格） | ✅（保留 PowerPoint 原生样式引用和样式目录） |
 | 富文本 `<p>/<span>/<strong>/<em>` | ✅ | ✅ | ✅ |
 | 页背景 `solid` / `gradient` | ✅ | ✅ | ✅ |
 | 页背景 `Fill::Image`（图片填充） | ✅ | ✅（`a:blipFill`） | ✅ |
@@ -95,14 +95,8 @@ cargo run -- convert 某模板.pptx ./converted
 | 渐变填充 `gradient` | ✅ | ✅ | ✅ |
 
 > **给 AI 的硬规则**：
-> 1. 目标是「能 `build` 出 PPTX」时，**只使用** `text` / `shape` / `line` /
->    `image` / `icon` + solid/gradient/image 背景 + 主题 colors/textStyles + 富文本。
->    **不要** 在页面里放 `table` 或 `chart` 元素，否则 `build` 会中止。
-> 2. 若用户需要表格/图表，**优先用 `shape` + `text` 手工拼装**（网格用 `shape`
->    画单元格、`text` 写内容、`line` 画分隔线），效果可控且能 build。
-> 3. 若只要「可校验的 PPTD 数据」（后续交给别的工具或未来 writer 补全），可写全要素，
->    但需在交付说明里标注「table/chart 当前无法 build 成 PPTX」。
-> 4. 图表 series 目前只建型 5 类：`bar` / `line` / `area` / `pie` / `scatter`。
+> 1. 可编辑表格使用 `table`。`chart` 元素会让 `build` 中止，需出图时可用 `shape`、`line` 和 `text` 绘制。
+> 2. 图表 series 目前只建型 5 类：`bar` / `line` / `area` / `pie` / `scatter`。
 >    写 `bubble` / `candlestick` / `radar` / `waterfall` / `heatmap` / `treemap` /
 >    `sunburst` / `sankey` **会解析失败**（未知 series tag）。
 
@@ -220,7 +214,7 @@ theme:
       fontSize: 18
       color: "$text"
       lineHeight: 1.6
-  tableStyles:                  # 命名表格样式（build 暂未支持 table，但 check/dump 可用）
+  tableStyles:                  # 命名表格样式
     default:
       firstRowStyle:
         fill: {type: solid, color: "$primary"}
@@ -386,7 +380,7 @@ flip: [false, true]     # [水平翻转, 垂直翻转]
 
 检索：https://fontawesome.com/search?ic=free-collection
 
-### 7.7 table 表格（check/dump 可用，build 暂不支持）
+### 7.7 table 原生表格
 
 ```yaml
 - elementId: tbl
@@ -407,10 +401,11 @@ flip: [false, true]     # [水平翻转, 垂直翻转]
 **合并单元格规则**：用 `rowSpan`/`colSpan` 声明合并范围，**被覆盖的位置从 `rows`
 数组里省略，不需要 `null` 占位**。例如左上 2×2 合并后：第 0 行只剩 2 项（合并格 +
 (0,2)），第 1 行只剩 1 项（(1,2)）。`check` 会校验：比例和为 1、行数=`rowHeights`
-长度、每行 cell 数 ≤ 列数（合并格已省略）。
+长度，以及合并范围是否越界、重叠或占用过多列。
 
-> ⚠️ build 阶段遇到 `table` 会报 `not supported yet` 并中止。要出 PPTX 请用
-> `shape`+`text` 手工拼装表格。
+`build` 会将主题和内联样式解析到各个单元格。`convert` 提取网格、合并关系和直接设置的单元格格式，同时保存 PowerPoint 的样式引用、行列条带设置和样式目录。样式目录引用的独立资源（如自定义样式中的图片）目前无法随样式迁移。
+
+`cellInsets: [2, 8, 2, 8]` 是 SlideForge 的单元格扩展字段，按上、右、下、左设置内边距（px）。`marginTop` 设置段前距。
 
 ### 7.8 chart 图表（check/dump 仅 5 类 series，build 不支持）
 
@@ -616,7 +611,7 @@ cargo run -- build docs/samples/min/deck.pptd --output min.pptx
 4. **主题优先**：颜色/文本样式集中放 `theme`，元素里用 `$key` 引用，少写魔法色值。
 5. **shape 比例守恒**：custom 几何保持 `viewBoxW:viewBoxH = bounds.w:bounds.h`。
 6. **富文本用块标量 `|`**：含 `style=` 的 `text` 一律块标量，避免 YAML 误解析。
-7. **要 build 就别用 table/chart**：用 `shape`+`text`+`line` 手工拼表格/图表。
+7. 用 `table` 创建可编辑表格。图表可用 `shape`、`text` 和 `line` 绘制。
 8. **并行写文件**：生成多页时一次性并行写多个 `.page`，减少往返。
 9. **line 的退化**：水平直线 `bounds` 高度可为 0、`viewBox:[w,1]`、`points:"0,0 w,0"`。
 
@@ -628,7 +623,7 @@ cargo run -- build docs/samples/min/deck.pptd --output min.pptx
 4. `columnWidths`/`rowHeights` 和不为 1（浮点误差也要 ≤ 1e-3）→ check 报错。
 5. 表格合并格没从 `rows` 省略，还塞 `null` → check 报 cell 数超列数。
 6. chart 写了 `bubble`/`sankey` 等 → **解析失败**（未知 series tag）。
-7. 页面里有 `table` 或 `chart` 还去 `build` → 中止报 `not supported yet`。
+7. 页面里有 `chart` 还去 `build` → 中止报 `not supported yet`。
 8. `content.text` 用普通字符串却含 `style="..."` → YAML 解析错乱。
 9. `Image.src` 引用目录外文件 → 违反自包含规则。
 10. 给 `shape` 想加文字 → shape 不支持内嵌文字，要另加 `text` 元素。
@@ -645,7 +640,7 @@ cargo run -- convert 某模板.pptx ./converted
 
 `convert` 提取母版→布局→页面三层烘焙、文本框/形状/连线/图片/图标、主题色与尺寸，
 并把自定义几何（custGeom）的 guide 公式求值后写成 SVG path。**不支持的元素不静默
-丢弃**：图表、表格等会逐项报告（页号 + 元素名 + 原因），转换照常成功。改完后再
+丢弃**：图表等会逐项报告（页号 + 元素名 + 原因），转换照常成功。改完后再
 `build` 回 PPTX 做往返验证。
 
 版式（layouts）行为：每个 slideMaster 下的**全部** slideLayout 都会转换——包括没

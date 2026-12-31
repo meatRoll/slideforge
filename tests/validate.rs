@@ -175,6 +175,50 @@ elements:
 }
 
 #[test]
+fn table_rejects_invalid_merge_ranges() {
+    let deck = r#"elements:
+  - elementId: zero
+    elementType: table
+    bounds: [0, 0, 300, 200]
+    columnWidths: [0.3, 0.4, 0.3]
+    rowHeights: [0.5, 0.5]
+    rows:
+      - [{colSpan: 0}]
+      - []
+  - elementId: outside
+    elementType: table
+    bounds: [0, 0, 300, 200]
+    columnWidths: [1.0]
+    rowHeights: [1.0]
+    rows:
+      - [{rowSpan: 2}]
+  - elementId: overlap
+    elementType: table
+    bounds: [0, 0, 300, 200]
+    columnWidths: [0.3, 0.4, 0.3]
+    rowHeights: [0.5, 0.5]
+    rows:
+      - [{}, {rowSpan: 2}]
+      - [{colSpan: 2}]
+"#;
+    let entry = tmp_deck("table-merge-ranges", MINIMAL_DECK, &[("p.page", deck)]);
+    let project = pptd::load_project(Path::new(&entry)).unwrap();
+    let issues = validate_project(&project);
+    for (id, reason) in [
+        ("zero", "zero cell span"),
+        ("outside", "cell span outside the table"),
+        ("overlap", "cell span overlapping another merge"),
+    ] {
+        assert!(
+            issues.iter().any(|issue| {
+                issue.message.contains(&format!("table `{id}`")) && issue.message.contains(reason)
+            }),
+            "missing diagnostic for {id}: {issues:?}"
+        );
+    }
+}
+
+#[test]
 fn animation_must_reference_existing_element() {
     let page = r#"
 elements:

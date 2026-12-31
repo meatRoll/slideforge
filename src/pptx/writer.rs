@@ -23,7 +23,9 @@
 //! - media parts (`png`/`jpg`/`jpeg`) with `contain`/`cover` `a:srcRect`
 //!   cropping computed from sniffed image dimensions.
 //!
-//! Not yet: `table`, `chart` elements (build fails with an explicit
+//! Native tables use inline DrawingML grid, cell and merge properties.
+//!
+//! Not yet: `chart` elements (build fails with an explicit
 //! [`Error::Unsupported`]); rich text tags beyond `p`/`span`/`strong`/`em`
 //! (`<u>`/`<s>`/`<sup>`/`<sub>`/`<a>`/`<ul>`/`<ol>`/`<li>`); image fills on
 //! shapes (`fill_xml` rejects `Fill::Image` — only backgrounds support
@@ -59,8 +61,8 @@ use crate::pptx::media::MediaRegistry;
 use crate::pptx::opc::{Rel, content_types_xml, ns, rel_kind, rels_xml};
 use crate::pptx::package::{ContentType, PackageEntry};
 use crate::pptx::render;
-use crate::pptx::theme::theme_xml;
-use crate::pptx::xml::Xml;
+use crate::pptx::theme::theme_xml_with_font_scheme;
+use crate::pptx::xml::{Xml, fragment, parse_fragment};
 use crate::{Error, Result};
 
 /// Renders a validated [`Project`] to a `.pptx` OPC package.
@@ -125,11 +127,19 @@ impl<'a> PptxWriter<'a> {
         // docProps
         entries.push(core_properties_xml(presentation));
 
+        let font_scheme = presentation
+            .pptx_font_scheme
+            .as_deref()
+            .map(|xml| {
+                parse_fragment(xml, ns::DRAWINGML, "fontScheme").and_then(|el| fragment(&el))
+            })
+            .transpose()?;
+
         // theme
         entries.push(PackageEntry::typed(
             "ppt/theme/theme1.xml",
             ContentType::Theme,
-            theme_xml(presentation.theme.as_ref()),
+            theme_xml_with_font_scheme(presentation.theme.as_ref(), font_scheme.as_deref()),
         ));
 
         // SlideForge layout extension (P3): if the deck declares layouts,
@@ -195,7 +205,11 @@ impl<'a> PptxWriter<'a> {
             // background + decorative elements (non-selectable on slides).
             for (i, (_key, def)) in layouts_owned.iter().enumerate() {
                 let ln = i + 1;
-                let lmedia = collect_media_from(def.background.as_ref(), &def.elements);
+                let lmedia = collect_media_from(
+                    def.background.as_ref(),
+                    &def.elements,
+                    presentation.theme.as_ref(),
+                )?;
                 let mut ctx = render::RenderCtx::new(presentation.theme.as_ref());
                 ctx.media = lmedia.clone();
                 for src in &lmedia {
@@ -249,7 +263,11 @@ impl<'a> PptxWriter<'a> {
             let index = i + 1;
             // P3: slide media = own background image + own element images
             // (layout decorations live on the slideLayout part now).
-            let used = collect_media_from(page.background.as_ref(), &page.elements);
+            let used = collect_media_from(
+                page.background.as_ref(),
+                &page.elements,
+                presentation.theme.as_ref(),
+            )?;
             let mut ctx = render::RenderCtx::new(presentation.theme.as_ref());
             ctx.media = used.clone();
             for src in &used {
@@ -305,7 +323,7 @@ impl<'a> PptxWriter<'a> {
         entries.push(PackageEntry::typed(
             "ppt/presentation.xml",
             ContentType::Presentation,
-            presentation_xml(presentation),
+            presentation_xml(presentation)?,
         ));
         let mut presentation_rels = vec![
             Rel::new(
@@ -320,6 +338,19 @@ impl<'a> PptxWriter<'a> {
                 &format!("rId{}", i + 2),
                 rel_kind::SLIDE,
                 format!("slides/slide{i}.xml"),
+            ));
+        }
+        if let Some(styles) = presentation.pptx_table_styles.as_deref() {
+            let styles = parse_fragment(styles, ns::DRAWINGML, "tblStyleLst")?;
+            entries.push(PackageEntry::typed(
+                "ppt/tableStyles.xml",
+                ContentType::TableStyles,
+                fragment(&styles)?,
+            ));
+            presentation_rels.push(Rel::new(
+                &format!("rId{}", page_count + 3),
+                rel_kind::TABLE_STYLES,
+                "tableStyles.xml",
             ));
         }
         entries.push(PackageEntry::opaque(
@@ -437,7 +468,7 @@ fn core_properties_xml(presentation: &Presentation) -> PackageEntry {
     )
 }
 
-fn presentation_xml(presentation: &Presentation) -> Vec<u8> {
+fn presentation_xml(presentation: &Presentation) -> Result<Vec<u8>> {
     let cx = render::emu(presentation.size.width).to_string();
     let cy = render::emu(presentation.size.height).to_string();
     let mut x = Xml::new();
@@ -461,8 +492,12 @@ fn presentation_xml(presentation: &Presentation) -> Vec<u8> {
     x.end("p:sldIdLst");
     x.leaf("p:sldSz", &[("cx", &cx), ("cy", &cy)]);
     x.leaf("p:notesSz", &[("cx", "6858000"), ("cy", "9144000")]);
+    if let Some(defaults) = presentation.pptx_default_text_style.as_deref() {
+        let defaults = parse_fragment(defaults, ns::PRESENTATIONML, "defaultTextStyle")?;
+        x.append_fragment(&fragment(&defaults)?);
+    }
     x.end("p:presentation");
-    x.into_string().into_bytes()
+    Ok(x.into_string().into_bytes())
 }
 
 fn slide_master_xml(layout_count: usize, theme: Option<&Theme>) -> String {
@@ -578,10 +613,11 @@ fn emit_tx_style(x: &mut Xml, name: &str, style: Option<&TextStyleConfig>, fallb
             x.end("a:solidFill");
         }
     }
-    if let Some(FontFamily::Single(f)) = style.and_then(|s| s.font_family.as_ref()) {
-        x.leaf("a:latin", &[("typeface", f)]);
-        x.leaf("a:ea", &[("typeface", f)]);
-        x.leaf("a:cs", &[("typeface", f)]);
+    if let Some(family) = style.and_then(|s| s.font_family.as_ref()) {
+        render::emit_font_slots(x, family);
+        if let FontFamily::Single(face) = family {
+            x.leaf("a:cs", &[("typeface", face)]);
+        }
     }
     x.end("a:defRPr");
     x.end("a:lvl1pPr");
@@ -618,7 +654,8 @@ fn slide_layout_xml() -> String {
 fn collect_media_from(
     background: Option<&crate::pptd::shared::Fill>,
     elements: &[Element],
-) -> Vec<String> {
+    theme: Option<&Theme>,
+) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     let push = |src: &str, out: &mut Vec<String>| {
         if !out.iter().any(|s| s == src) {
@@ -631,6 +668,9 @@ fn collect_media_from(
     for element in elements {
         match element {
             Element::Image(image) => push(&image.src, &mut out),
+            Element::Table(table) => {
+                super::table::collect_images(table, theme, |src| push(src, &mut out))?
+            }
             Element::Video(m) | Element::Audio(m) => {
                 push(&m.src, &mut out);
                 if let Some(poster) = &m.poster {
@@ -640,7 +680,7 @@ fn collect_media_from(
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// A media part's target path relative to a slide/layout part dir.

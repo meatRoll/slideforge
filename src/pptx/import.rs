@@ -11,11 +11,12 @@
 //! * pictures (`p:pic`) with `media/…` assets copied next to the project;
 //! * `pptd:icon` extension shapes → `elementType: icon` (round-trips our own
 //!   files and Kimi exports);
+//! * native tables (`p:graphicFrame` + `a:tbl`) with merges and direct cell formatting;
 //! * solid / gradient fills, borders, theme colors, page backgrounds.
 //!
 //! Constructs the downstream pipeline cannot represent are **not silently
 //! dropped**: they are reported in [`ConvertReport::skipped`] with the slide
-//! number, element name and reason (charts, tables, image fills, unusual
+//! number, element name and reason (charts, unsupported image fills, unusual
 //! geometry or transforms…).
 //!
 //! [`crate::hash`] bookkeeping is built in: `convert` compares the source
@@ -40,11 +41,13 @@ use crate::pptd::elements::{
 };
 use crate::pptd::layout::{LayoutDef, PlaceholderDef};
 use crate::pptd::shared::{
-    Alignment, Border, Bounds, Color, Fill, FontFamily, GradientFill, GradientType,
+    Alignment, Border, Bounds, Color, Fill, FontFamily, FontSlots, GradientFill, GradientType,
     HorizontalAlign, ImageCrop, ImageFit, ImageFitMode, LineStyle, Shadow, VerticalAlign,
 };
 use crate::pptd::theme::{TextStyleConfig, Theme};
 use crate::{Error, Result};
+
+mod table;
 
 /// EMU per design px; the exact inverse of [`super::render::emu`].
 const EMU_PER_PX: f64 = 12700.0;
@@ -167,6 +170,28 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
     let theme_part = master_target
         .as_deref()
         .and_then(|master| first_rels_target(&mut zip, master, "theme"));
+    let theme_xml = theme_part
+        .as_deref()
+        .and_then(|part| parse_part(&mut zip, part).ok());
+    let pptx_font_scheme = theme_xml
+        .as_ref()
+        .and_then(|theme| first(theme, "themeElements"))
+        .and_then(|elements| first(elements, "fontScheme"))
+        .map(super::xml::fragment)
+        .transpose()?;
+    let pptx_default_text_style = first(&pres, "defaultTextStyle")
+        .map(super::xml::fragment)
+        .transpose()?;
+    let table_styles = first_rels_target(&mut zip, &presentation_part, "tableStyles")
+        .and_then(|part| parse_part(&mut zip, &part).ok());
+    let has_default_table_style = table_styles
+        .as_ref()
+        .and_then(|styles| attr(styles, "def"))
+        .is_some_and(|id| !id.is_empty());
+    let pptx_table_styles = table_styles
+        .as_ref()
+        .map(super::xml::fragment)
+        .transpose()?;
     let slots = theme_part
         .as_deref()
         .map(|part| read_theme_slots(&mut zip, part))
@@ -181,7 +206,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
         .unwrap_or_default();
     let master_styles = master_target
         .as_deref()
-        .map(|master| master_text_styles(&mut zip, master, &slots, &fonts))
+        .map(|master| master_text_styles(&mut zip, master, &slots))
         .unwrap_or_default();
     let master_bg = master_target
         .as_deref()
@@ -316,6 +341,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
         let master_spc_bef = ldefaults.spc_bef;
         let mut ctx = PageCtx {
             page_no,
+            has_default_table_style,
             slots: &slots,
             defaults: ldefaults,
             master_line_spacing,
@@ -389,6 +415,9 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
         } else {
             Some(layouts)
         },
+        pptx_font_scheme,
+        pptx_default_text_style,
+        pptx_table_styles,
         pages,
     };
     let deck_yaml = serde_yaml::to_string(&presentation)
@@ -418,6 +447,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
 /// Context threaded through a single slide's element extraction.
 struct PageCtx<'a> {
     page_no: usize,
+    has_default_table_style: bool,
     slots: &'a SlotColors,
     /// Master `otherStyle` default run properties for un-styled runs.
     defaults: MasterDefaults,
@@ -776,7 +806,6 @@ fn master_text_styles(
     zip: &mut zip::ZipArchive<fs::File>,
     master_part: &str,
     slots: &SlotColors,
-    fonts: &ThemeFonts,
 ) -> std::collections::HashMap<String, TextStyleConfig> {
     let mut out = std::collections::HashMap::new();
     let Ok(master) = parse_part(zip, master_part) else {
@@ -803,12 +832,13 @@ fn master_text_styles(
                 .and_then(|r| attr(r, "sz"))
                 .and_then(|s| s.parse::<f64>().ok())
                 .map(|v| v / 100.0),
-            font_family: rpr
-                .and_then(|r| first(r, "latin"))
-                .and_then(|l| attr(l, "typeface"))
-                .filter(|s| !s.is_empty())
-                .and_then(|tf| resolve_typeface(tf, fonts))
-                .map(FontFamily::Single),
+            font_family: rpr.map(|rpr| FontFamily::Slots {
+                slots: FontSlots {
+                    latin: font_face(rpr, "latin"),
+                    ea: font_face(rpr, "ea"),
+                    cs: font_face(rpr, "cs"),
+                },
+            }),
             bold: rpr
                 .and_then(|r| attr(r, "b"))
                 .and_then(|s| s.parse::<u8>().ok())
@@ -1095,6 +1125,7 @@ fn build_layout(
     {
         let mut lctx = PageCtx {
             page_no: 0,
+            has_default_table_style: false,
             slots,
             defaults: defaults.clone(),
             master_line_spacing: defaults.line_spacing,
@@ -1445,6 +1476,19 @@ fn walk_sp_tree_child(
         "graphicFrame" => {
             let name = cnv_name(el).unwrap_or_else(|| "graphicFrame".into());
             let uri = graphic_uri(el).unwrap_or_default();
+            if uri == super::table::TABLE_URI {
+                match table::import(el, rels, ctx, group, &name) {
+                    Ok(mut table) => {
+                        if group_id.is_some() {
+                            table.common.group_bounds = first(el, "xfrm")
+                                .map(|transform| to_bounds(&Xform::parse(transform)));
+                        }
+                        out.push(Some(Element::Table(table)));
+                    }
+                    Err(reason) => ctx.skip(&name, reason),
+                }
+                return Ok(());
+            }
             let kind = if uri.contains("/chart") {
                 "chart"
             } else if uri.contains("/table") {
@@ -1958,7 +2002,7 @@ fn map_sp(
         ctx.para_line_spacing = para_line_spacing;
         let saved_mtop = ctx.para_margin_top;
         ctx.para_margin_top = para_margin_top;
-        let mut content = text_content(tx_body, ctx.slots, ctx, &name);
+        let mut content = text_content(tx_body, ctx.slots, ctx, false, false);
         ctx.para_margin_top = saved_mtop;
         ctx.para_line_spacing = saved_para;
         ctx.defaults = saved_defaults;
@@ -2200,54 +2244,8 @@ fn border_from_el(sp_el: &XmlEl, slots: &SlotColors) -> Option<Border> {
     // means "no line" and must NOT fall back to the style lnRef.
     if let Some(sp_pr) = first(sp_el, "spPr") {
         if let Some(ln) = first(sp_pr, "ln") {
-            if first(ln, "noFill").is_some() {
-                return None;
-            }
-            let width = attr(ln, "w")
-                .and_then(|s| s.parse::<i64>().ok())
-                .map(|v| px(v as f64));
-            let style = first(ln, "prstDash")
-                .and_then(|d| attr(d, "val"))
-                .map(|v| match v {
-                    "dash" | "sysDash" | "dashDot" | "lgDash" | "lgDashDot" | "lgDashDotDot"
-                    | "sysDashDot" => LineStyle::Dash,
-                    "dot" => LineStyle::Dot,
-                    "sysDot" => LineStyle::SysDot,
-                    _ => LineStyle::Solid,
-                });
-            // A gradient outline is captured verbatim; a solid colour
-            // directly. A `<a:ln>` with neither a solidFill nor a gradFill is
-            // still preserved as an empty line element (PowerPoint colourises
-            // it through `p:style > lnRef`, e.g. the 1pt frame on slide-2
-            // label cards) instead of being dropped.
-            let gradient = first(ln, "gradFill")
-                .and_then(|g| gradient_from(g, slots))
-                .and_then(|f| match f {
-                    Fill::Gradient {
-                        gradient_type,
-                        stops,
-                        angle,
-                        scaled,
-                    } => Some(GradientFill {
-                        gradient_type,
-                        stops,
-                        angle,
-                        scaled,
-                    }),
-                    _ => None,
-                });
-            let color = first(ln, "solidFill").and_then(|s| color_from_fill(s, slots));
-            let mut border = Border {
-                style,
-                width,
-                color,
-                gradient,
-            };
-            // A line with neither a solidFill nor a gradFill is colourised
-            // by Office through `<p:style><a:lnRef …>` (slide-2 label cards
-            // use idx=3 → lt1, a white 1pt frame). Resolve that reference
-            // into an explicit colour so PowerPoint _and_ LibreOffice draw
-            // the same white frame instead of a renderer-default tint.
+            let mut border = line_border(ln, slots)?;
+            // A line without an explicit fill may inherit a shape style.
             if border.color.is_none() && border.gradient.is_none() {
                 if let Some(ln_ref) = ln_ref_border(sp_el, slots) {
                     border.color = ln_ref.color;
@@ -2258,8 +2256,53 @@ fn border_from_el(sp_el: &XmlEl, slots: &SlotColors) -> Option<Border> {
             return Some(border);
         }
     }
-    // No explicit spPr `<a:ln>` → fall back to `<p:style><a:lnRef>`.
     ln_ref_border(sp_el, slots)
+}
+
+fn line_border(ln: &XmlEl, slots: &SlotColors) -> Option<Border> {
+    if first(ln, "noFill").is_some() {
+        return None;
+    }
+    let width = attr(ln, "w")
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| px(v as f64));
+    let style = first(ln, "prstDash")
+        .and_then(|d| attr(d, "val"))
+        .map(|v| match v {
+            "dash" | "sysDash" | "dashDot" | "lgDash" | "lgDashDot" | "lgDashDotDot"
+            | "sysDashDot" => LineStyle::Dash,
+            "dot" => LineStyle::Dot,
+            "sysDot" => LineStyle::SysDot,
+            _ => LineStyle::Solid,
+        });
+    // A gradient outline is captured verbatim; a solid colour
+    // directly. A `<a:ln>` with neither a solidFill nor a gradFill is
+    // still preserved as an empty line element (PowerPoint colourises
+    // it through `p:style > lnRef`, e.g. the 1pt frame on slide-2
+    // label cards) instead of being dropped.
+    let gradient = first(ln, "gradFill")
+        .and_then(|g| gradient_from(g, slots))
+        .and_then(|f| match f {
+            Fill::Gradient {
+                gradient_type,
+                stops,
+                angle,
+                scaled,
+            } => Some(GradientFill {
+                gradient_type,
+                stops,
+                angle,
+                scaled,
+            }),
+            _ => None,
+        });
+    let color = first(ln, "solidFill").and_then(|s| color_from_fill(s, slots));
+    Some(Border {
+        style,
+        width,
+        color,
+        gradient,
+    })
 }
 
 /// `<p:style><a:lnRef idx="N"> <colour/> </a:lnRef>` → the shape's outline
@@ -3138,8 +3181,9 @@ fn bg_fill(slide_or_master: &XmlEl, slots: &SlotColors) -> Option<Fill> {
 fn text_content(
     tx_body: &XmlEl,
     slots: &SlotColors,
-    ctx: &mut PageCtx<'_>,
-    _name: &str,
+    ctx: &PageCtx<'_>,
+    escape_plain_text: bool,
+    native_table_style: bool,
 ) -> Option<TextContent> {
     let body_pr = first(tx_body, "bodyPr");
     let anchor = body_pr.and_then(|b| attr(b, "anchor")).map(|a| match a {
@@ -3187,12 +3231,9 @@ fn text_content(
                 .collect::<BTreeMap<_, _>>()
         })
         .filter(|m| !m.is_empty());
-    // Text insets: OOXML defaults when the attribute is absent are
-    // lIns/rIns = 91440 EMU (7.2px) and tIns/bIns = 45720 EMU (3.6px).
-    // Using 7.2 for all pushed text ~3.6px too low on boxes with an
-    // empty `<a:bodyPr/>` (e.g. slide-3 label boxes 应用背景/行业痛点).
-    // Emitting explicit margins makes the rebuild reproduce the source
-    // box exactly, while kimi decks keep their explicit zero insets.
+    // Preserve absent insets so the renderer can apply its native defaults.
+    // LibreOffice positions text differently when nominal OOXML defaults
+    // are supplied as explicit insets.
     let insets = |key: &str| -> Option<f64> {
         body_pr
             .and_then(|b| attr(b, key))
@@ -3200,11 +3241,14 @@ fn text_content(
             .map(|v| px(v as f64))
     };
     let (margin_top, margin_left, margin_right, margin_bottom) = (
-        insets("tIns").or(Some(3.6)),
-        insets("lIns").or(Some(7.2)),
-        insets("rIns").or(Some(7.2)),
-        insets("bIns").or(Some(3.6)),
+        insets("tIns"),
+        insets("lIns"),
+        insets("rIns"),
+        insets("bIns"),
     );
+    let pptx_inherit_insets = [margin_top, margin_left, margin_right, margin_bottom]
+        .iter()
+        .any(Option::is_none);
 
     let paragraphs: Vec<&XmlEl> = children(tx_body, "p");
     if paragraphs.is_empty() {
@@ -3219,6 +3263,7 @@ fn text_content(
     struct RichLine {
         align: Option<HorizontalAlign>,
         line_height: Option<f64>,
+        line_height_px: Option<f64>,
         margin_top_px: Option<f64>,
         runs: Vec<(Option<RunStyle>, String)>,
     }
@@ -3243,31 +3288,14 @@ fn text_content(
         let p_pr = first(p, "pPr");
         // A paragraph's own `defRPr` further narrows the master defaults
         // for its runs (WPS boxes regularly carry `sz=1400` there).
-        let para_defaults = p_pr
-            .and_then(|pp| first(pp, "defRPr"))
-            .map(|dr| {
-                let mut d = ctx.defaults.clone();
-                if let Some(sz) = attr(dr, "sz").and_then(|s| s.parse::<f64>().ok()) {
-                    d.sz = Some(sz / 100.0);
-                }
-                if let Some(c) = color_from_fill(dr, slots) {
-                    d.color = Some(c);
-                }
-                if let Some(tf) = first(dr, "latin")
-                    .and_then(|l| attr(l, "typeface"))
-                    .filter(|s| !s.is_empty())
-                {
-                    d.latin_typeface = Some(tf.to_string());
-                }
-                if let Some(b) = attr(dr, "b").and_then(|s| s.parse::<u8>().ok()) {
-                    d.bold = Some(b != 0);
-                }
-                if let Some(i) = attr(dr, "i").and_then(|s| s.parse::<u8>().ok()) {
-                    d.italic = Some(i != 0);
-                }
-                d
-            })
-            .unwrap_or_else(|| ctx.defaults.clone());
+        let defaults = if native_table_style {
+            MasterDefaults::default()
+        } else {
+            ctx.defaults.clone()
+        };
+        let paragraph_rpr = p_pr.and_then(|pp| first(pp, "defRPr"));
+        let para_defaults =
+            paragraph_rpr.map_or(defaults.clone(), |dr| merge_def_rpr(defaults, dr, slots));
         let algn = p_pr.and_then(|pp| attr(pp, "algn")).map(|a| match a {
             "ctr" => HorizontalAlign::Center,
             "r" => HorizontalAlign::Right,
@@ -3275,15 +3303,20 @@ fn text_content(
             "dist" => HorizontalAlign::Distributed,
             _ => HorizontalAlign::Left,
         });
-        let ln = p_pr
-            .and_then(|pp| first(pp, "lnSpc"))
+        let spacing = p_pr.and_then(|pp| first(pp, "lnSpc"));
+        let fixed_height = spacing
+            .and_then(|ls| first(ls, "spcPts"))
+            .and_then(|sp| attr(sp, "val"))
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| v / 100.0);
+        let ln = spacing
             .and_then(|ls| first(ls, "spcPct"))
             .and_then(|sp| attr(sp, "val"))
             .and_then(|v| v.parse::<f64>().ok())
             .map(|v| v / 100000.0)
             // Placeholder paragraphs inherit the master/layout `lnSpc`
             // when their own `<a:pPr>` carries none (OOXML chain).
-            .or(ctx.para_line_spacing);
+            .or(ctx.para_line_spacing.filter(|_| fixed_height.is_none()));
         let mt = p_pr
             .and_then(|pp| first(pp, "spcBef"))
             .and_then(|b| first(b, "spcPts"))
@@ -3301,8 +3334,13 @@ fn text_content(
                         .and_then(|t| t.get_text())
                         .map(|c| c.to_string())
                         .unwrap_or_default();
-                    let st =
-                        RunStyle::from_rpr(first(child, "rPr"), slots, &para_defaults, &ctx.fonts);
+                    let st = RunStyle::from_rpr(
+                        first(child, "rPr"),
+                        paragraph_rpr,
+                        slots,
+                        &para_defaults,
+                        &ctx.fonts,
+                    );
                     runs.push((st, t));
                 }
                 "br" => runs.push((None, "\n".into())),
@@ -3324,6 +3362,7 @@ fn text_content(
         out_lines.push(RichLine {
             align: algn,
             line_height: ln,
+            line_height_px: fixed_height,
             margin_top_px: mt,
             runs,
         });
@@ -3347,6 +3386,7 @@ fn text_content(
     // line height (QuickLook/WPS ≈ 1.2× font), and emitting `spcPct=100000`
     // would force a tight 1.0× that doesn't match the source.
     let line_height = first.line_height;
+    let line_height_px = first.line_height_px;
     let run_style = first.runs.first().and_then(|(st, _)| st.clone());
     if first.runs.iter().all(|(_, t)| t.is_empty()) && out_lines.len() == 1 {
         return None; // textless box
@@ -3368,14 +3408,29 @@ fn text_content(
             l.runs.len() == 1
                 && l.align == align
                 && l.line_height == line_height
+                && l.line_height_px == line_height_px
                 && l.margin_top_px.is_none()
                 && l.runs[0].0 == run_style
         });
 
+    // In a styled table, a run without an override inherits from the native
+    // table style. Using the first run as the cell default would override it.
+    let run_style = if native_table_style && !uniform {
+        None
+    } else {
+        run_style
+    };
     let text = if uniform {
         out_lines
             .iter()
-            .map(|l| l.runs[0].1.clone())
+            .map(|l| {
+                let text = &l.runs[0].1;
+                if escape_plain_text {
+                    escape_text(text)
+                } else {
+                    text.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     } else {
@@ -3389,6 +3444,8 @@ fn text_content(
             // 120% default.
             if let Some(lh) = l.line_height {
                 style_parts.push(format!("line-height:{lh}"));
+            } else if let Some(lh) = l.line_height_px {
+                style_parts.push(format!("line-height:{lh}px"));
             }
             if let Some(mt) = l.margin_top_px {
                 style_parts.push(format!("margin-top:{mt}px"));
@@ -3421,9 +3478,25 @@ fn text_content(
                 if let Some(c) = st.as_ref().and_then(|s| s.color.clone()) {
                     span_style.push(format!("color:{}", c.0));
                 }
-                if let Some(FontFamily::Single(n)) = st.as_ref().and_then(|s| s.font_family.clone())
+                if let Some(FontFamily::Slots { slots }) =
+                    st.as_ref().and_then(|s| s.font_family.as_ref())
                 {
-                    span_style.push(format!("font-family:{n}"));
+                    span_style.push("-pptx-font-slots:1".into());
+                    for (key, face) in [
+                        ("-pptx-latin", &slots.latin),
+                        ("-pptx-ea", &slots.ea),
+                        ("-pptx-cs", &slots.cs),
+                    ] {
+                        if let Some(face) = face {
+                            let face = face
+                                .replace('%', "%25")
+                                .replace(';', "%3B")
+                                .replace('"', "%22")
+                                .replace('<', "%3C")
+                                .replace('>', "%3E");
+                            span_style.push(format!("{key}:{face}"));
+                        }
+                    }
                 }
                 if st.as_ref().and_then(|s| s.bold) != run_style.as_ref().and_then(|s| s.bold) {
                     span_style.push(format!(
@@ -3475,12 +3548,13 @@ fn text_content(
         italic: run_style.as_ref().and_then(|s| s.italic),
         background_color: None,
         line_height: if uniform { line_height } else { None },
-        line_height_px: None,
+        line_height_px: if uniform { line_height_px } else { None },
         letter_spacing: None,
         margin_top,
         margin_left,
         margin_right,
         margin_bottom,
+        pptx_inherit_insets,
         autofit,
         text_direction,
         wrap,
@@ -3508,6 +3582,12 @@ fn text_content(
     })
 }
 
+fn font_face(properties: &XmlEl, slot: &str) -> Option<String> {
+    first(properties, slot)
+        .and_then(|font| attr(font, "typeface"))
+        .map(str::to_owned)
+}
+
 /// First run's text properties (others are compared for the flattening warn).
 #[derive(Debug, Clone, PartialEq)]
 struct RunStyle {
@@ -3521,40 +3601,51 @@ struct RunStyle {
 impl RunStyle {
     fn from_rpr(
         rpr: Option<&XmlEl>,
+        paragraph_rpr: Option<&XmlEl>,
         slots: &SlotColors,
         defaults: &MasterDefaults,
         fonts: &ThemeFonts,
     ) -> Option<Self> {
-        let rpr = rpr?;
         // Explicit attributes win; anything missing falls back to the
         // master's otherStyle defaults, and theme aliases are resolved to
         // concrete typefaces. Without this, a run that merely says
         // `<a:rPr/>` would render at the forward writer's 18pt black
         // instead of the master's 28pt + tx1.
-        let explicit_sz = attr(rpr, "sz").and_then(|s| s.parse::<f64>().ok());
-        let explicit_fill = color_from_fill(rpr, slots);
-        let explicit_bold = attr(rpr, "b")
-            .and_then(|s| s.parse::<u8>().ok())
-            .map(|v| v != 0);
-        let explicit_italic = attr(rpr, "i")
-            .and_then(|s| s.parse::<u8>().ok())
-            .map(|v| v != 0);
+        let attribute = |key| rpr.and_then(|rpr| attr(rpr, key));
+        let explicit_sz = attribute("sz").and_then(|s| s.parse::<f64>().ok());
+        let explicit_fill = rpr.and_then(|rpr| color_from_fill(rpr, slots));
+        let boolean = |key| match attribute(key) {
+            Some("1" | "true") => Some(true),
+            Some("0" | "false") => Some(false),
+            _ => None,
+        };
+        let explicit_bold = boolean("b");
+        let explicit_italic = boolean("i");
 
         let font_size = explicit_sz.map(|s| s / 100.0).or(defaults.sz);
         let color = explicit_fill.or_else(|| defaults.color.clone());
         let bold = explicit_bold.or(defaults.bold);
         let italic = explicit_italic.or(defaults.italic);
 
-        // Family: run latin → master default, each alias-resolved. The
-        // `ea`/`cs` slots are dropped: with an explicit latin the visible CJK
-        // face is the designer's choice; when only aliases exist the theme
-        // face governs.
-        let latin: Option<String> = first(rpr, "latin")
-            .and_then(|l| attr(l, "typeface"))
-            .filter(|s| !s.is_empty())
-            .or(defaults.latin_typeface.as_deref())
-            .and_then(|tf| resolve_typeface(tf, fonts));
-        let font_family = latin.map(FontFamily::Single);
+        let face = |slot| {
+            rpr.and_then(|rpr| first(rpr, slot))
+                .or_else(|| paragraph_rpr.and_then(|rpr| first(rpr, slot)))
+                .and_then(|font| attr(font, "typeface"))
+                .map(str::to_owned)
+        };
+        let latin = face("latin").or_else(|| {
+            defaults
+                .latin_typeface
+                .as_deref()
+                .and_then(|tf| resolve_typeface(tf, fonts))
+        });
+        let font_family = Some(FontFamily::Slots {
+            slots: FontSlots {
+                latin,
+                ea: face("ea"),
+                cs: face("cs"),
+            },
+        });
 
         Some(RunStyle {
             color,
@@ -3651,13 +3742,18 @@ mod tests {
         // `<a:rPr/>` — no sz, no fill, no latin: the effective style must be
         // the master's 28.35pt black Calibri, not the renderer's 18pt black.
         let rpr = parse(r#"<rPr lang="en-US"/>"#);
-        let st = RunStyle::from_rpr(Some(&rpr), &SlotColors::new(), &defaults(), &fonts())
+        let st = RunStyle::from_rpr(Some(&rpr), None, &SlotColors::new(), &defaults(), &fonts())
             .expect("rPr must yield a style");
         assert_eq!(st.font_size, Some(28.35));
         assert_eq!(st.color.as_ref().map(|c| c.0.as_str()), Some("#000000"));
         assert_eq!(
             st.font_family,
-            Some(FontFamily::Single("Calibri".to_string())),
+            Some(FontFamily::Slots {
+                slots: FontSlots {
+                    latin: Some("Calibri".into()),
+                    ..Default::default()
+                }
+            }),
             "+mn-lt alias must resolve to the theme minor font"
         );
     }
@@ -3667,14 +3763,19 @@ mod tests {
         let rpr = parse(
             r#"<rPr sz="4000" b="1"><solidFill><srgbClr val="0D37D4"/></solidFill><latin typeface="微软雅黑"/></rPr>"#,
         );
-        let st = RunStyle::from_rpr(Some(&rpr), &SlotColors::new(), &defaults(), &fonts())
+        let st = RunStyle::from_rpr(Some(&rpr), None, &SlotColors::new(), &defaults(), &fonts())
             .expect("rPr must yield a style");
         assert_eq!(st.font_size, Some(40.0));
         assert!(st.bold == Some(true));
         assert_eq!(st.color.as_ref().map(|c| c.0.as_str()), Some("#0D37D4"));
         assert_eq!(
             st.font_family,
-            Some(FontFamily::Single("微软雅黑".to_string()))
+            Some(FontFamily::Slots {
+                slots: FontSlots {
+                    latin: Some("微软雅黑".into()),
+                    ..Default::default()
+                }
+            })
         );
         // The missing italic falls back to the (empty) default.
         assert_eq!(st.italic, None);
@@ -3687,8 +3788,14 @@ mod tests {
         let mut slots = SlotColors::new();
         slots.insert("dk1".into(), "000000".into());
         slots.insert("tx1".into(), "000000".into());
-        let st = RunStyle::from_rpr(Some(&rpr), &slots, &MasterDefaults::default(), &fonts())
-            .expect("rPr must yield a style");
+        let st = RunStyle::from_rpr(
+            Some(&rpr),
+            None,
+            &slots,
+            &MasterDefaults::default(),
+            &fonts(),
+        )
+        .expect("rPr must yield a style");
         assert_eq!(st.color.as_ref().map(|c| c.0.as_str()), Some("#000000"));
     }
 

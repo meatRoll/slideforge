@@ -48,7 +48,11 @@ pub struct CellStyle {
     pub text: TextStyleConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::shared::deserialize_cell_border"
+    )]
     pub border: Option<BorderSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Alignment>,

@@ -13,6 +13,7 @@ pub enum ContentType {
     SlideMaster,
     SlideLayout,
     Theme,
+    TableStyles,
     CoreProperties,
     ImagePng,
     ImageJpeg,
@@ -35,6 +36,9 @@ impl ContentType {
                 "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
             }
             ContentType::Theme => "application/vnd.openxmlformats-officedocument.theme+xml",
+            ContentType::TableStyles => {
+                "application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml"
+            }
             ContentType::CoreProperties => {
                 "application/vnd.openxmlformats-package.core-properties+xml"
             }

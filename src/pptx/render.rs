@@ -1,7 +1,7 @@
 //! Element → drawingml rendering inside a slide's `cSld/spTree`.
 //!
 //! Supported: `text`, `shape`, `line`, `icon` (Font Awesome glyphs as custom
-//! geometry) and `image` (blip media parts). Unsupported (`table`, `chart`)
+//! geometry), `image`, embedded media, and native tables. Charts
 //! fail with an explicit [`Error::Unsupported`]. Shape drop shadows
 //! (`a:effectLst > a:outerShdw`, incl. `sx`/`sy` scale + `algn`) and
 //! `<p:grpSp>` group reconstruction (SlideForge group extension) are
@@ -9,12 +9,12 @@
 
 use crate::pptd::elements::{GroupDef, GroupXfrm};
 use crate::pptd::shared::{
-    Alignment, Border, Bounds, Color, Fill, FontFamily, GradientType, HorizontalAlign,
-    ImageFitMode, LineStyle, Shadow, VerticalAlign,
+    Alignment, Border, Bounds, Color, Fill, FontFamily, FontSlots, GradientType, HorizontalAlign,
+    ImageCrop, ImageFit, ImageFitMode, LineStyle, Shadow, VerticalAlign,
 };
 use crate::pptd::{
     Element, Icon, Image, Line, LineCurve, Media, PlaceholderDef, Shape, Text, TextAutofit,
-    TextContent, TextDirection, Theme,
+    TextContent, TextDirection, TextStyleConfig, Theme,
 };
 use crate::{Error, Result};
 
@@ -48,7 +48,7 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    fn next_id(&mut self) -> usize {
+    pub(super) fn next_id(&mut self) -> usize {
         self.shape_id += 1;
         self.shape_id
     }
@@ -84,9 +84,10 @@ pub fn render_element(
         Element::Image(image) => render_image(xml, ctx, image),
         Element::Video(m) => render_media(xml, ctx, m, "video"),
         Element::Audio(m) => render_media(xml, ctx, m, "audio"),
+        Element::Table(table) => super::table::render_table(xml, ctx, table),
         other => Err(Error::Unsupported(format!(
             "element `{}` of type `{}` on page {} is not supported yet \
-             (supported so far: text, shape, line, icon, image, video, audio)",
+             (supported so far: text, shape, line, icon, image, video, audio, table)",
             other.element_id(),
             other.type_name(),
             page_index + 1
@@ -319,6 +320,15 @@ fn emit_fill_color(xml: &mut Xml, color: &ResolvedColor) {
 /// `a:ln` from a border spec. Schema order inside `a:ln`: fill, then
 /// `a:prstDash`, then the join. `prstDash` must never be an attribute.
 fn border_xml(xml: &mut Xml, theme: Option<&Theme>, border: &Border) -> Result<()> {
+    line_properties_xml(xml, theme, "a:ln", border)
+}
+
+pub(super) fn line_properties_xml(
+    xml: &mut Xml,
+    theme: Option<&Theme>,
+    tag: &str,
+    border: &Border,
+) -> Result<()> {
     // Emit `w` whenever the border carries a fill, so a solid/gradient
     // outline keeps its source thickness (OOXML defaults `<a:ln w>` to
     // 0.75pt when the attribute is missing; PowerPoint/Impress respect
@@ -336,9 +346,9 @@ fn border_xml(xml: &mut Xml, theme: Option<&Theme>, border: &Border) -> Result<(
         LineStyle::SysDot => "sysDot",
     });
     if let Some(width) = &width_attr {
-        xml.start("a:ln", &[("w", width)]);
+        xml.start(tag, &[("w", width)]);
     } else {
-        xml.start("a:ln", &[]);
+        xml.start(tag, &[]);
     }
     if let Some(grad) = &border.gradient {
         fill_xml(
@@ -362,14 +372,14 @@ fn border_xml(xml: &mut Xml, theme: Option<&Theme>, border: &Border) -> Result<(
     if let Some(dash) = dash {
         xml.leaf("a:prstDash", &[("val", dash)]);
     }
-    xml.end("a:ln");
+    xml.end(tag);
     Ok(())
 }
 
 /// `a:effectLst > a:outerShdw` from a [`Shadow`]. Emitted inside `p:spPr`
 /// after the border. `blur` → `blurRad` (EMU); `offset` → `dist`+`dir`
 /// (dir in 1/60000 deg). The colour's alpha rides on the `<a:srgbClr>`.
-fn shadow_xml(xml: &mut Xml, theme: Option<&Theme>, shadow: &Shadow) -> Result<()> {
+pub(super) fn shadow_xml(xml: &mut Xml, theme: Option<&Theme>, shadow: &Shadow) -> Result<()> {
     let resolved = resolve_color(theme, &shadow.color)?;
     xml.start("a:effectLst", &[]);
     let blur = emu(shadow.blur).to_string();
@@ -391,20 +401,19 @@ fn shadow_xml(xml: &mut Xml, theme: Option<&Theme>, shadow: &Shadow) -> Result<(
         ("blurRad", blur.as_str()),
         ("dist", dist_s.as_str()),
         ("dir", dir_s.as_str()),
-        ("rotWithShape", "0"),
     ];
+    let inner = shadow.inner.unwrap_or(false);
+    if !inner {
+        attrs.push(("rotWithShape", "0"));
+    }
     let scale_s;
-    if let Some(s) = shadow.scale {
+    if let Some(s) = shadow.scale.filter(|_| !inner) {
         scale_s = ((s * 100000.0).round() as i64).to_string();
         attrs.push(("sx", scale_s.as_str()));
         attrs.push(("sy", scale_s.as_str()));
         attrs.push(("algn", "ctr"));
     }
-    let tag = if shadow.inner.unwrap_or(false) {
-        "a:innerShdw"
-    } else {
-        "a:outerShdw"
-    };
+    let tag = if inner { "a:innerShdw" } else { "a:outerShdw" };
     xml.start(tag, &attrs);
     srgb(xml, &resolved.rgb, resolved.alpha);
     xml.end(tag);
@@ -558,6 +567,7 @@ pub fn render_layout_placeholder(
         .and_then(|c| resolve_color(theme, c).ok().map(|rc| Color(rc.rgb)))
         .or(raw_color);
     let style = EffTextStyle {
+        inherit_native_text_style: false,
         color,
         font_size: def.font_size.or_else(|| base.and_then(|b| b.font_size)),
         font_family: def
@@ -575,6 +585,7 @@ pub fn render_layout_placeholder(
         margin_left: None,
         margin_right: None,
         margin_bottom: None,
+        pptx_inherit_insets: false,
         autofit: None,
         body_pr_extras: None,
         bullet_char: None,
@@ -598,7 +609,9 @@ pub fn render_layout_placeholder(
 
 /// Effective text style after the inheritance chain
 /// (content fields > `content.style` → theme.textStyles > defaults).
+#[derive(Default)]
 pub struct EffTextStyle {
+    pub(super) inherit_native_text_style: bool,
     pub color: Option<Color>,
     pub font_size: Option<f64>,
     pub font_family: Option<FontFamily>,
@@ -613,6 +626,7 @@ pub struct EffTextStyle {
     pub margin_left: Option<f64>,
     pub margin_right: Option<f64>,
     pub margin_bottom: Option<f64>,
+    pub(super) pptx_inherit_insets: bool,
     pub autofit: Option<TextAutofit>,
     /// Raw `a:bodyPr` attributes preserved verbatim from the source.
     pub body_pr_extras: Option<std::collections::BTreeMap<String, String>>,
@@ -632,6 +646,7 @@ pub fn effective_text_style(theme: Option<&Theme>, content: &TextContent) -> Eff
         .as_deref()
         .and_then(|style| theme.and_then(|t| t.text_styles.get(style.trim_start_matches('$'))));
     EffTextStyle {
+        inherit_native_text_style: false,
         color: content
             .color
             .clone()
@@ -658,6 +673,7 @@ pub fn effective_text_style(theme: Option<&Theme>, content: &TextContent) -> Eff
         margin_left: content.margin_left,
         margin_right: content.margin_right,
         margin_bottom: content.margin_bottom,
+        pptx_inherit_insets: content.pptx_inherit_insets,
         autofit: content.autofit,
         body_pr_extras: content.body_pr_extras.clone(),
         bullet_char: content.bullet_char.clone(),
@@ -755,16 +771,7 @@ fn emit_lst_style(xml: &mut Xml, style: &EffTextStyle, is_placeholder: bool) {
             xml.end("a:solidFill");
         }
         if let Some(f) = &style.font_family {
-            match f {
-                FontFamily::Single(name) => {
-                    xml.leaf("a:latin", &[("typeface", name)]);
-                    xml.leaf("a:ea", &[("typeface", name)]);
-                }
-                FontFamily::Bilingual { latin, ea } => {
-                    xml.leaf("a:latin", &[("typeface", latin)]);
-                    xml.leaf("a:ea", &[("typeface", ea)]);
-                }
-            }
+            emit_font_slots(xml, f);
         }
         xml.end("a:defRPr");
     }
@@ -853,50 +860,33 @@ fn render_text(
         return Ok(());
     }
 
-    // Rich text (`<p>`/`<span>`/`<strong>` …): parse paragraph + run styles.
-    if text.content.text.contains('<') {
-        xml.start("p:txBody", &[]);
-        render_rich_body(
-            xml,
-            ctx.theme,
-            &style,
-            &text.content.text,
-            anchor,
-            text.placeholder.is_some(),
-        )?;
-        xml.end("p:txBody");
-        xml.end("p:sp");
-        return Ok(());
-    }
-
     xml.start("p:txBody", &[]);
     let wrap = if style.wrap == Some(false) {
         "none"
     } else {
         "square"
     };
-    let ins = |v: Option<f64>| -> String { emu(v.unwrap_or(0.0)).to_string() };
-    let mut bpr_v: Vec<String> = vec![
-        ins(style.margin_left),
-        ins(style.margin_right),
-        ins(style.margin_top),
-        ins(style.margin_bottom),
-        wrap.to_string(),
-        "0".to_string(),
-        anchor.to_string(),
-    ];
-    let mut bpr_k: Vec<&str> = vec!["lIns", "rIns", "tIns", "bIns", "wrap", "rtlCol", "anchor"];
-    if let Some(extras) = &style.body_pr_extras {
-        for (k, v) in extras {
-            bpr_k.push(k.as_str());
-            bpr_v.push(v.clone());
-        }
-    }
-    let bpr_attrs: Vec<(&str, &str)> = bpr_k
-        .into_iter()
-        .zip(bpr_v.iter().map(String::as_str))
+    let default_inset = (!style.pptx_inherit_insets).then_some(0.0);
+    let insets = [
+        ("lIns", style.margin_left),
+        ("rIns", style.margin_right),
+        ("tIns", style.margin_top),
+        ("bIns", style.margin_bottom),
+    ]
+    .map(|(key, value)| (key, value.or(default_inset).map(|v| emu(v).to_string())));
+    let mut body_attrs: Vec<_> = insets
+        .iter()
+        .filter_map(|(key, value)| Some((*key, value.as_deref()?)))
         .collect();
-    xml.start("a:bodyPr", &bpr_attrs);
+    body_attrs.extend([("wrap", wrap), ("rtlCol", "0"), ("anchor", anchor)]);
+    if let Some(extras) = &style.body_pr_extras {
+        body_attrs.extend(
+            extras
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    }
+    xml.start("a:bodyPr", &body_attrs);
     match style.autofit {
         Some(TextAutofit::FitShape) => xml.leaf("a:spAutoFit", &[]),
         Some(TextAutofit::FitText) => xml.leaf("a:normAutofit", &[]),
@@ -905,6 +895,13 @@ fn render_text(
     }
     xml.end("a:bodyPr");
     emit_lst_style(xml, &style, text.placeholder.is_some());
+
+    if text.content.text.contains('<') {
+        render_paragraphs(xml, ctx.theme, &style, parse_rich(&text.content.text), None);
+        xml.end("p:txBody");
+        xml.end("p:sp");
+        return Ok(());
+    }
 
     // Plain text: every line becomes one paragraph (the `<p>` equivalence).
     let sz = (style.font_size.unwrap_or(18.0) * 100.0)
@@ -970,10 +967,10 @@ fn css_pairs(style: &str) -> Vec<(String, String)> {
     style
         .split(';')
         .filter_map(|kv| {
-            let mut it = kv.split(':');
-            let key = it.next()?.trim();
-            let value = it.next()?.trim();
-            if key.is_empty() || value.is_empty() {
+            let (key, value) = kv.split_once(':')?;
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() || (value.is_empty() && !key.starts_with("-pptx-")) {
                 None
             } else {
                 Some((key.to_ascii_lowercase(), value.to_string()))
@@ -1028,15 +1025,7 @@ fn parse_rich(text: &str) -> Vec<RichPara> {
             line_height: None,
             line_height_px: None,
             margin_top_px: None,
-            runs: vec![RichRun {
-                text: unescape_xml(line),
-                size: None,
-                color: None,
-                family: None,
-                bold: None,
-                italic: None,
-                styled: false,
-            }],
+            runs: parse_runs(line),
         }
     }
 
@@ -1044,7 +1033,12 @@ fn parse_rich(text: &str) -> Vec<RichPara> {
     let mut pos = 0usize;
     loop {
         let remaining = &text[pos..];
-        let Some(p_start) = remaining.find("<p") else {
+        let Some((p_start, _)) = remaining.match_indices("<p").find(|(start, _)| {
+            remaining
+                .as_bytes()
+                .get(start + 2)
+                .is_some_and(|next| *next == b'>' || next.is_ascii_whitespace())
+        }) else {
             // Remaining plain text: line-based paragraphs.
             for line in remaining.split('\n') {
                 if !line.trim().is_empty() {
@@ -1064,6 +1058,10 @@ fn parse_rich(text: &str) -> Vec<RichPara> {
             .find('>')
             .unwrap_or(remaining[p_start + 2..].len());
         let gt = tag_start + gt_rel;
+        if gt == text.len() {
+            paras.push(plain_para(&remaining[p_start..]));
+            break;
+        }
         // `<p style="...">` — tolerate the space after the tag name.
         let style_attr = text[tag_start..gt].trim();
         let style = style_attr
@@ -1111,7 +1109,7 @@ fn parse_runs(inner: &str) -> Vec<RichRun> {
     struct Flags {
         size: Option<f64>,
         color: Option<String>,
-        family: Option<String>,
+        family: Option<FontFamily>,
         bold: Option<bool>,
         italic: Option<bool>,
         styled: bool,
@@ -1153,7 +1151,27 @@ fn parse_runs(inner: &str) -> Vec<RichRun> {
                 let pairs = css_pairs(style);
                 flags.size = css_value(&pairs, "font-size").and_then(css_px);
                 flags.color = css_value(&pairs, "color").map(str::to_string);
-                flags.family = css_value(&pairs, "font-family").map(str::to_string);
+                flags.family = if css_value(&pairs, "-pptx-font-slots").is_some() {
+                    let face = |key| {
+                        css_value(&pairs, key).map(|value| {
+                            value
+                                .replace("%3E", ">")
+                                .replace("%3C", "<")
+                                .replace("%22", "\"")
+                                .replace("%3B", ";")
+                                .replace("%25", "%")
+                        })
+                    };
+                    Some(FontFamily::Slots {
+                        slots: FontSlots {
+                            latin: face("-pptx-latin"),
+                            ea: face("-pptx-ea"),
+                            cs: face("-pptx-cs"),
+                        },
+                    })
+                } else {
+                    css_value(&pairs, "font-family").map(|name| FontFamily::Single(name.to_owned()))
+                };
                 flags.bold = css_value(&pairs, "font-weight")
                     .map(|w| matches!(w, "bold" | "bolder" | "600" | "700" | "800" | "900"));
                 flags.italic = css_value(&pairs, "font-style").map(|s| s != "normal");
@@ -1186,7 +1204,7 @@ fn parse_runs(inner: &str) -> Vec<RichRun> {
                 buf.push('\n');
             } else {
                 // Unknown tag: keep it as literal text (rare).
-                buf.push_str(&rest[lt..end + 1]);
+                buf.push_str(&tag[..=end]);
             }
             rest = &rest[lt + end + 1..];
         } else {
@@ -1215,54 +1233,31 @@ fn parse_runs(inner: &str) -> Vec<RichRun> {
     merged
 }
 
-/// Render a rich-text body (inside an open `p:txBody`): per-paragraph `pPr`
-/// + styled runs.
-fn render_rich_body(
+pub(super) fn table_text(
+    xml: &mut Xml,
+    theme: Option<&Theme>,
+    text: &str,
+    style: &EffTextStyle,
+    cell_style: &TextStyleConfig,
+) {
+    xml.start("a:txBody", &[]);
+    xml.leaf("a:bodyPr", &[]);
+    xml.leaf("a:lstStyle", &[]);
+    render_paragraphs(xml, theme, style, parse_rich(text), Some(cell_style));
+    xml.end("a:txBody");
+}
+
+fn render_paragraphs(
     xml: &mut Xml,
     theme: Option<&Theme>,
     style: &EffTextStyle,
-    text: &str,
-    anchor: &str,
-    is_placeholder: bool,
-) -> Result<()> {
-    // Box-level defaults (shared with the plain-text path).
-    let wrap = if style.wrap == Some(false) {
-        "none"
-    } else {
-        "square"
-    };
-    let ins = |v: Option<f64>| -> String { emu(v.unwrap_or(0.0)).to_string() };
-    let mut bpr_v: Vec<String> = vec![
-        ins(style.margin_left),
-        ins(style.margin_right),
-        ins(style.margin_top),
-        ins(style.margin_bottom),
-        wrap.to_string(),
-        "0".to_string(),
-        anchor.to_string(),
-    ];
-    let mut bpr_k: Vec<&str> = vec!["lIns", "rIns", "tIns", "bIns", "wrap", "rtlCol", "anchor"];
-    if let Some(extras) = &style.body_pr_extras {
-        for (k, v) in extras {
-            bpr_k.push(k.as_str());
-            bpr_v.push(v.clone());
-        }
+    paragraphs: Vec<RichPara>,
+    cell_style: Option<&TextStyleConfig>,
+) {
+    if paragraphs.is_empty() && cell_style.is_some() {
+        xml.leaf("a:p", &[]);
     }
-    let bpr_attrs: Vec<(&str, &str)> = bpr_k
-        .into_iter()
-        .zip(bpr_v.iter().map(String::as_str))
-        .collect();
-    xml.start("a:bodyPr", &bpr_attrs);
-    match style.autofit {
-        Some(TextAutofit::FitShape) => xml.leaf("a:spAutoFit", &[]),
-        Some(TextAutofit::FitText) => xml.leaf("a:normAutofit", &[]),
-        Some(TextAutofit::Fixed) => xml.leaf("a:noAutofit", &[]),
-        None => {}
-    }
-    xml.end("a:bodyPr");
-    emit_lst_style(xml, style, is_placeholder);
-
-    for para in parse_rich(text) {
+    for para in paragraphs {
         xml.start("a:p", &[]);
         let algn = para
             .align
@@ -1280,7 +1275,12 @@ fn render_rich_body(
             .unwrap_or("l");
         let line_height_pct = para
             .line_height
-            .or(style.line_height)
+            .or_else(|| {
+                para.line_height_px
+                    .is_none()
+                    .then_some(style.line_height)
+                    .flatten()
+            })
             .map(|multiple| ((multiple * 100000.0).round() as u64).to_string());
         let line_height_pts = para
             .line_height_px
@@ -1306,7 +1306,10 @@ fn render_rich_body(
                 xml.end("a:lnSpc");
             }
         }
-        if let Some(mt) = para.margin_top_px {
+        if let Some(mt) = para
+            .margin_top_px
+            .or_else(|| cell_style.and_then(|s| s.margin_top))
+        {
             let pts = ((mt * 100.0).round() as u64).to_string();
             xml.start("a:spcBef", &[]);
             xml.leaf("a:spcPts", &[("val", &pts)]);
@@ -1316,32 +1319,32 @@ fn render_rich_body(
         xml.end("a:pPr");
 
         for run in &para.runs {
-            emit_run_styled(xml, theme, style, Some(run), &run.text);
+            emit_run_styled(xml, theme, style, Some(run), &run.text, cell_style);
         }
         // A paragraph with no runs is an empty spacer line; emitting an
         // endParaRPr would also pin its paragraph-mark size, changing the
         // spacer height versus the source (which has no endParaRPr either).
         if !para.runs.is_empty() {
-            let sz = para
+            let size = para
                 .runs
                 .iter()
-                .find(|r| r.size.is_some())
-                .and_then(|r| r.size)
+                .find_map(|run| run.size)
                 .or(style.font_size)
-                .unwrap_or(18.0);
-            let sz = ((sz * 100.0).round() as u64).to_string();
-            xml.leaf(
-                "a:endParaRPr",
-                &[("lang", "en-US"), ("sz", &sz), ("noProof", "1")],
-            );
+                .or_else(|| (!style.inherit_native_text_style).then_some(18.0));
+            if let Some(size) = size {
+                let size = (size * 100.0).round().to_string();
+                xml.leaf(
+                    "a:endParaRPr",
+                    &[("lang", "en-US"), ("sz", &size), ("noProof", "1")],
+                );
+            }
         }
         xml.end("a:p");
     }
-    Ok(())
 }
 
 fn emit_run(xml: &mut Xml, theme: Option<&Theme>, style: &EffTextStyle, text: &str) {
-    emit_run_styled(xml, theme, style, None, text);
+    emit_run_styled(xml, theme, style, None, text, None);
 }
 
 /// Effective per-run override parsed from PPTD rich text.
@@ -1349,7 +1352,7 @@ struct RichRun {
     text: String,
     size: Option<f64>,
     color: Option<String>,
-    family: Option<String>,
+    family: Option<FontFamily>,
     /// `None` inherits the box/paragraph style; `Some` is an explicit reset.
     bold: Option<bool>,
     italic: Option<bool>,
@@ -1373,53 +1376,83 @@ fn emit_run_styled(
     style: &EffTextStyle,
     run: Option<&RichRun>,
     text: &str,
+    cell_style: Option<&TextStyleConfig>,
 ) {
     let run = run.filter(|r| r.styled);
-    let font_size = run.and_then(|r| r.size).or(style.font_size).unwrap_or(18.0);
+    let font_size = run
+        .and_then(|r| r.size)
+        .or(style.font_size)
+        .or_else(|| (!style.inherit_native_text_style).then_some(18.0));
+    let default_family = FontFamily::Single("MiSans".to_owned());
     let font_family = run
-        .and_then(|r| r.family.as_deref())
-        .map(|f| FontFamily::Single(f.to_owned()))
-        .or_else(|| style.font_family.clone())
-        .unwrap_or(FontFamily::Single("MiSans".to_owned()));
+        .and_then(|r| r.family.as_ref())
+        .or(style.font_family.as_ref())
+        .or_else(|| (!style.inherit_native_text_style).then_some(&default_family));
     let color = run
         .and_then(|r| r.color.as_deref())
         .map(|c| Color(c.to_owned()))
         .or_else(|| style.color.clone())
-        .unwrap_or(Color("#000000".to_owned()));
-    let bold = run.and_then(|r| r.bold).unwrap_or(style.bold == Some(true));
-    let italic = run
-        .and_then(|r| r.italic)
-        .unwrap_or(style.italic == Some(true));
+        .or_else(|| (!style.inherit_native_text_style).then(|| Color("#000000".into())));
+    let bold = run.and_then(|r| r.bold).or(style.bold);
+    let italic = run.and_then(|r| r.italic).or(style.italic);
 
-    let sz = (font_size * 100.0).round().to_string();
-    let mut attrs: Vec<(&str, &str)> = vec![("lang", "en-US"), ("sz", &sz), ("noProof", "1")];
-    if bold {
-        attrs.push(("b", "1"));
+    let sz = font_size.map(|size| (size * 100.0).round().to_string());
+    let mut attrs = vec![("lang", "en-US"), ("noProof", "1")];
+    if let Some(sz) = sz.as_deref() {
+        attrs.push(("sz", sz));
     }
-    if italic {
-        attrs.push(("i", "1"));
+    for (key, value) in [("b", bold), ("i", italic)] {
+        if let Some(value) = value {
+            attrs.push((key, if value { "1" } else { "0" }));
+        }
+    }
+    let spacing = cell_style
+        .and_then(|s| s.letter_spacing)
+        .map(|v| (v * 100.0).round().to_string());
+    if let Some(value) = spacing.as_deref() {
+        attrs.push(("spc", value));
     }
 
     xml.start("a:r", &[]);
     xml.start("a:rPr", &attrs);
-    let resolved = resolve_color(theme, &color).unwrap_or(ResolvedColor {
-        rgb: "000000".to_owned(),
-        alpha: None,
-    });
-    emit_fill_color(xml, &resolved);
-    match &font_family {
-        FontFamily::Single(name) => {
-            xml.leaf("a:latin", &[("typeface", name)]);
-            xml.leaf("a:ea", &[("typeface", name)]);
-        }
-        FontFamily::Bilingual { latin, ea } => {
-            xml.leaf("a:latin", &[("typeface", latin)]);
-            xml.leaf("a:ea", &[("typeface", ea)]);
-        }
+    if let Some(color) = color {
+        let resolved = resolve_color(theme, &color).unwrap_or(ResolvedColor {
+            rgb: "000000".to_owned(),
+            alpha: None,
+        });
+        emit_fill_color(xml, &resolved);
+    }
+    if let Some(highlight) = cell_style
+        .and_then(|s| s.background_color.as_ref())
+        .and_then(|color| resolve_color(theme, color).ok())
+    {
+        xml.start("a:highlight", &[]);
+        srgb(xml, &highlight.rgb, highlight.alpha);
+        xml.end("a:highlight");
+    }
+    if let Some(font_family) = font_family {
+        emit_font_slots(xml, font_family);
     }
     xml.end("a:rPr");
     xml.text_elem("a:t", text);
     xml.end("a:r");
+}
+
+pub(super) fn emit_font_slots(xml: &mut Xml, font_family: &FontFamily) {
+    let (latin, ea, cs) = match font_family {
+        FontFamily::Single(name) => (Some(name.as_str()), Some(name.as_str()), None),
+        FontFamily::Bilingual { latin, ea } => (Some(latin.as_str()), Some(ea.as_str()), None),
+        FontFamily::Slots { slots } => (
+            slots.latin.as_deref(),
+            slots.ea.as_deref(),
+            slots.cs.as_deref(),
+        ),
+    };
+    for (tag, face) in [("a:latin", latin), ("a:ea", ea), ("a:cs", cs)] {
+        if let Some(face) = face {
+            xml.leaf(tag, &[("typeface", face)]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1748,10 +1781,13 @@ fn render_icon(xml: &mut Xml, ctx: &mut RenderCtx<'_>, icon: &Icon) -> Result<()
 
 /// Compute the `a:srcRect` crop/pad per `fit` + `crop`. Positive values crop
 /// inward, negative pad outward with transparent pixels; unit 100000 = 100%.
-fn src_rect(image: &Image, size: Option<ImageSize>) -> (i64, i64, i64, i64) {
-    let bw = image.common.bounds.width;
-    let bh = image.common.bounds.height;
-    let mode = image.fit.map(|f| f.mode).unwrap_or(ImageFitMode::Cover);
+fn src_rect(
+    (bw, bh): (f64, f64),
+    fit: Option<ImageFit>,
+    crop: Option<ImageCrop>,
+    size: Option<ImageSize>,
+) -> (i64, i64, i64, i64) {
+    let mode = fit.map(|f| f.mode).unwrap_or(ImageFitMode::Cover);
 
     let (mut l, mut t, mut r, mut b) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     if let Some(ImageSize { width, height }) = size {
@@ -1796,7 +1832,7 @@ fn src_rect(image: &Image, size: Option<ImageSize>) -> (i64, i64, i64, i64) {
             }
         }
     }
-    if let Some(crop) = &image.crop {
+    if let Some(crop) = crop {
         l += crop.left.unwrap_or(0.0);
         t += crop.top.unwrap_or(0.0);
         r += crop.right.unwrap_or(0.0);
@@ -1827,7 +1863,39 @@ fn render_image(xml: &mut Xml, ctx: &mut RenderCtx<'_>, image: &Image) -> Result
     xml.start("p:blipFill", &[]);
     xml.start("a:blip", &[("r:embed", &rid)]);
     xml.end("a:blip");
-    let (l, t, r, b) = src_rect(image, ctx.image_size(&image.src));
+    src_rect_xml(
+        xml,
+        (image.common.bounds.width, image.common.bounds.height),
+        image.fit,
+        image.crop,
+        ctx.image_size(&image.src),
+    );
+    xml.start("a:stretch", &[]);
+    xml.leaf("a:fillRect", &[]);
+    xml.end("a:stretch");
+    xml.end("p:blipFill");
+
+    xml.start("p:spPr", &[]);
+    xfrm(
+        xml,
+        image.common.bounds,
+        image.common.rotation,
+        image.common.flip,
+    );
+    picture_properties(xml, ctx, image)?;
+    xml.end("p:spPr");
+    xml.end("p:pic");
+    Ok(())
+}
+
+pub(super) fn src_rect_xml(
+    xml: &mut Xml,
+    bounds: (f64, f64),
+    fit: Option<ImageFit>,
+    crop: Option<ImageCrop>,
+    size: Option<ImageSize>,
+) {
+    let (l, t, r, b) = src_rect(bounds, fit, crop, size);
     if l != 0 || t != 0 || r != 0 || b != 0 {
         let mut attrs: Vec<(&str, String)> = Vec::new();
         if l != 0 {
@@ -1846,18 +1914,9 @@ fn render_image(xml: &mut Xml, ctx: &mut RenderCtx<'_>, image: &Image) -> Result
         xml.start("a:srcRect", &attrs_ref);
         xml.end("a:srcRect");
     }
-    xml.start("a:stretch", &[]);
-    xml.leaf("a:fillRect", &[]);
-    xml.end("a:stretch");
-    xml.end("p:blipFill");
+}
 
-    xml.start("p:spPr", &[]);
-    xfrm(
-        xml,
-        image.common.bounds,
-        image.common.rotation,
-        image.common.flip,
-    );
+fn picture_properties(xml: &mut Xml, ctx: &RenderCtx<'_>, image: &Image) -> Result<()> {
     match &image.crop_shape {
         Some(shape) => {
             xml.start("a:prstGeom", &[("prst", &shape.shape_name)]);
@@ -1896,8 +1955,6 @@ fn render_image(xml: &mut Xml, ctx: &mut RenderCtx<'_>, image: &Image) -> Result
         xml.leaf("a:softEdge", &[("rad", &rad.to_string())]);
         xml.end("a:effectLst");
     }
-    xml.end("p:spPr");
-    xml.end("p:pic");
     Ok(())
 }
 
