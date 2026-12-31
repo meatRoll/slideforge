@@ -85,7 +85,7 @@ cargo run -- build tests/fixtures/buildable/buildable.pptd --output out.pptx
 cargo run -- convert 公司模板.pptx ./converted && cargo run -- build ./converted/deck.pptd --output roundtrip.pptx
 ```
 
-`convert` 提取 layer（母版→布局→页面自底向上烘焙）、文本框/形状/连线/图片/图标/原生表格、主题色与尺寸，并把自定义几何（custGeom）的 guide 公式求值后写成 SVG path；母版/版式写入 `Presentation.layouts`（布局扩展），`<p:grpSp>` 组合以组合扩展重建而非拍平。**不支持的元素不会静默丢弃**：图表等会在报告里逐项列出（页号 + 元素名 + 原因），转换照常成功。
+`convert` 提取可编辑的文本框、形状、连线、图片、图标、原生表格、备注、主题色和版式，并将原生 OOXML 部件保存在项目的 `pptx-parts/` 中。重建时保留源 PPTX 的图表、动画、切换、超链接、组合及母版关系，并把受支持的 PPTD 编辑写回对应位置。未映射为 PPTD 元素的图表等会在转换日志中标为保留在原生 OOXML 中。移动项目时请一并保留 `pptx-parts/`。编辑范围见 [PPTD 往返扩展](docs/pptd-roundtrip-extension.md)。
 
 **`.sync.hash` 同步记录与覆写守卫**：项目目录只有一个旁车文件 `.sync.hash`，每两行一条记录（hash + 路径），记的是“本项目上次合法写入某文件时它的 hash”——`convert` 记它转换的源，`build` 记它写出的产物，**写入即记账**，无需旗标。之后对同一文件再 `convert`，若实时哈希未变则跳过（“unchanged → skipped convert”）。`build` 对已存在的输出文件强制验明正身：实时计算其哈希与记录比对，一致才允许覆盖；被外部改过、或无记录无法担保，一律拒绝构建（退出码 2）并提示先 `convert` 吸收——**build 绝不静默覆盖它无法担保的文件**，这是「就地编辑已有 PPTX」流程的安全网。
 

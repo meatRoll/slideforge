@@ -354,6 +354,65 @@ fn native_table_styles_and_run_defaults_survive_conversion() {
     assert_eq!(rich_text.content.margin_bottom, Some(3.6));
     assert!(table.pptx_table_properties.is_some());
 
+    let native = work.join("native.pptx");
+    pptx::writer::PptxWriter::new(&project)
+        .build(&native)
+        .unwrap();
+    let mut native = zip::ZipArchive::new(fs::File::open(native).unwrap()).unwrap();
+    let mut original = zip::ZipArchive::new(fs::File::open(source).unwrap()).unwrap();
+    use std::io::Read as _;
+    for part in parts {
+        let read = |archive: &mut zip::ZipArchive<fs::File>| {
+            let mut bytes = Vec::new();
+            archive
+                .by_name(part)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            bytes
+        };
+        assert_eq!(read(&mut original), read(&mut native), "{part}");
+    }
+
+    let mut edited = project.clone();
+    let pptd::Element::Text(title) = &mut edited.pages[0].elements[0] else {
+        panic!("expected text");
+    };
+    title.content.text = "Edited & title".into();
+    let edited_path = work.join("edited.pptx");
+    pptx::writer::PptxWriter::new(&edited)
+        .build(&edited_path)
+        .unwrap();
+    let mut edited = zip::ZipArchive::new(fs::File::open(edited_path).unwrap()).unwrap();
+    let mut edited_slide = String::new();
+    edited
+        .by_name(parts[0])
+        .unwrap()
+        .read_to_string(&mut edited_slide)
+        .unwrap();
+    let mut original_slide = String::new();
+    original
+        .by_name(parts[0])
+        .unwrap()
+        .read_to_string(&mut original_slide)
+        .unwrap();
+    assert!(edited_slide.contains("Edited &amp; title"));
+    let native_tree = roxmltree::Document::parse(&original_slide).unwrap();
+    let edited_tree = roxmltree::Document::parse(&edited_slide).unwrap();
+    let table_range = |doc: &roxmltree::Document<'_>| {
+        doc.descendants()
+            .find(|node| node.has_tag_name((ns::DRAWINGML, "tbl")))
+            .unwrap()
+            .range()
+    };
+    assert_eq!(
+        original_slide[table_range(&native_tree)],
+        edited_slide[table_range(&edited_tree)]
+    );
+
+    let mut project = project;
+    // Also exercise the typed renderer's style and defaults without native parts.
+    project.presentation.pptx_parts = None;
     let rebuilt = work.join("rebuilt.pptx");
     pptx::writer::PptxWriter::new(&project)
         .build(&rebuilt)

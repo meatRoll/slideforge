@@ -19,7 +19,9 @@ pub struct ImageSize {
 
 /// Sniff PNG or JPEG dimensions from the file bytes.
 pub fn sniff_size(data: &[u8]) -> Option<ImageSize> {
-    png_size(data).or_else(|| jpeg_size(data))
+    png_size(data)
+        .or_else(|| jpeg_size(data))
+        .or_else(|| gif_size(data))
 }
 
 fn png_size(data: &[u8]) -> Option<ImageSize> {
@@ -31,6 +33,15 @@ fn png_size(data: &[u8]) -> Option<ImageSize> {
     } else {
         None
     }
+}
+
+fn gif_size(data: &[u8]) -> Option<ImageSize> {
+    if !matches!(data.get(..6)?, b"GIF87a" | b"GIF89a") {
+        return None;
+    }
+    let width = u16::from_le_bytes(data.get(6..8)?.try_into().ok()?).into();
+    let height = u16::from_le_bytes(data.get(8..10)?.try_into().ok()?).into();
+    Some(ImageSize { width, height })
 }
 
 fn jpeg_size(data: &[u8]) -> Option<ImageSize> {
@@ -118,15 +129,17 @@ impl MediaRegistry {
             .map(|e| e.to_ascii_lowercase());
 
         // Raster images: dimensions are needed for fit/crop math.
-        if matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg")) {
+        if matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg" | "gif")) {
             let extension = extension.expect("checked above");
-            let content_type = if extension == "png" {
-                ContentType::ImagePng
-            } else {
-                ContentType::ImageJpeg
+            let content_type = match extension.as_str() {
+                "png" => ContentType::ImagePng,
+                "gif" => ContentType::ImageGif,
+                _ => ContentType::ImageJpeg,
             };
             let size = sniff_size(&data).ok_or_else(|| {
-                Error::Unsupported(format!("media `{src}` is not a readable PNG/JPEG image"))
+                Error::Unsupported(format!(
+                    "media `{src}` is not a readable PNG/JPEG/GIF image"
+                ))
             })?;
             let index = self.parts.len();
             let package_path = format!("ppt/media/image{}.{extension}", index + 1);
@@ -156,7 +169,7 @@ impl MediaRegistry {
         ) {
             return Err(Error::Unsupported(format!(
                 "media `{src}` uses unsupported extension `{extension}` \
-                 (images: png/jpg/jpeg; a/v: mp4/m4v/mov/mp3/m4a/wav/wma)"
+                 (images: png/jpg/jpeg/gif; a/v: mp4/m4v/mov/mp3/m4a/wav/wma)"
             )));
         }
         let index = self.parts.len();

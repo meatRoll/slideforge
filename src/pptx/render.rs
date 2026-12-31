@@ -27,6 +27,7 @@ use super::{fa, svg_path};
 pub struct RenderCtx<'a> {
     pub theme: Option<&'a Theme>,
     shape_id: usize,
+    pub(super) native_media_rids: std::collections::HashMap<String, String>,
     /// Media sources used by the current slide, in usage order.
     pub media: Vec<String>,
     /// Media source → pixel dimensions (for `contain`/`cover` cropping).
@@ -42,6 +43,7 @@ impl<'a> RenderCtx<'a> {
         Self {
             theme,
             shape_id: 1,
+            native_media_rids: std::collections::HashMap::new(),
             media: Vec::new(),
             image_sizes: Vec::new(),
             in_layout: false,
@@ -53,8 +55,15 @@ impl<'a> RenderCtx<'a> {
         self.shape_id
     }
 
+    pub(super) fn start_shape_ids_at(&mut self, id: u32) {
+        self.shape_id = (id as usize).saturating_sub(1);
+    }
+
     /// Relationship id for a media source: `rId2` onwards (rId1 = layout).
     pub fn media_rid(&self, src: &str) -> Option<String> {
+        if let Some(id) = self.native_media_rids.get(src) {
+            return Some(id.clone());
+        }
         self.media
             .iter()
             .position(|s| s == src)
@@ -380,8 +389,14 @@ pub(super) fn line_properties_xml(
 /// after the border. `blur` → `blurRad` (EMU); `offset` → `dist`+`dir`
 /// (dir in 1/60000 deg). The colour's alpha rides on the `<a:srgbClr>`.
 pub(super) fn shadow_xml(xml: &mut Xml, theme: Option<&Theme>, shadow: &Shadow) -> Result<()> {
-    let resolved = resolve_color(theme, &shadow.color)?;
     xml.start("a:effectLst", &[]);
+    shadow_effect(xml, theme, shadow)?;
+    xml.end("a:effectLst");
+    Ok(())
+}
+
+fn shadow_effect(xml: &mut Xml, theme: Option<&Theme>, shadow: &Shadow) -> Result<()> {
+    let resolved = resolve_color(theme, &shadow.color)?;
     let blur = emu(shadow.blur).to_string();
     let (dist, dir) = match shadow.offset {
         Some((x, y)) => {
@@ -417,7 +432,6 @@ pub(super) fn shadow_xml(xml: &mut Xml, theme: Option<&Theme>, shadow: &Shadow) 
     xml.start(tag, &attrs);
     srgb(xml, &resolved.rgb, resolved.alpha);
     xml.end(tag);
-    xml.end("a:effectLst");
     Ok(())
 }
 pub fn fill_xml(
@@ -1652,7 +1666,7 @@ fn render_line(xml: &mut Xml, ctx: &mut RenderCtx<'_>, line: &Line) -> Result<()
             xml.leaf("a:pt", &[("x", &p1), ("y", &p1y)]);
             xml.leaf("a:pt", &[("x", &p2), ("y", &p2y)]);
             xml.leaf("a:pt", &[("x", &p3), ("y", &p3y)]);
-            xml.end("a:cTo");
+            xml.end("a:cubicBezTo");
         }
     } else {
         for (x, y) in rest {
@@ -1949,10 +1963,15 @@ fn picture_properties(xml: &mut Xml, ctx: &RenderCtx<'_>, image: &Image) -> Resu
         xml.leaf("a:noFill", &[]);
         xml.end("a:ln");
     }
-    if let Some(radius_px) = image.soft_edge.filter(|r| *r > 0.0) {
-        let rad = emu(radius_px) as u64;
+    let soft_edge = image.soft_edge.filter(|radius| *radius > 0.0);
+    if soft_edge.is_some() || image.shadow.is_some() {
         xml.start("a:effectLst", &[]);
-        xml.leaf("a:softEdge", &[("rad", &rad.to_string())]);
+        if let Some(shadow) = &image.shadow {
+            shadow_effect(xml, ctx.theme, shadow)?;
+        }
+        if let Some(radius) = soft_edge {
+            xml.leaf("a:softEdge", &[("rad", &emu(radius).to_string())]);
+        }
         xml.end("a:effectLst");
     }
     Ok(())

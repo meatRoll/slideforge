@@ -224,7 +224,7 @@ fn hundredths(value: &str) -> Option<f64> {
         .map(|n| n / 100.0)
 }
 
-fn import_fill(
+pub(super) fn import_fill(
     props: &XmlEl,
     rels: &BTreeMap<String, String>,
     ctx: &mut PageCtx<'_>,
@@ -237,7 +237,7 @@ fn import_fill(
         .and_then(|blip| attr(blip, "embed"))
         .and_then(|id| rels.get(id));
     let Some(part) = target else {
-        ctx.skip(name, "table image fill missing its embedded image");
+        ctx.skip(name, "image fill missing its embedded image");
         return None;
     };
     let basename = part.rsplit('/').next().unwrap_or_default();
@@ -246,17 +246,11 @@ fn import_fill(
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
-        ctx.skip(
-            name,
-            format!("table image fill format .{ext} is unsupported"),
-        );
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif") {
+        ctx.skip(name, format!("image fill format .{ext} is unsupported"));
         return None;
     }
-    let basename = ctx
-        .media
-        .entry(part.clone())
-        .or_insert_with(|| basename.to_owned());
+    let src = ctx.media_src(part);
     let crop = first(fill, "srcRect").map(|rect| {
         let read = |key| attr(rect, key).and_then(percentage);
         ImageCrop {
@@ -271,7 +265,7 @@ fn import_fill(
         .and_then(|a| attr(a, "amt"))
         .and_then(percentage);
     Some(Fill::Image {
-        src: format!("media/{basename}"),
+        src,
         fit: Some(ImageFit {
             mode: ImageFitMode::Fill,
         }),

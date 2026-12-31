@@ -14,6 +14,24 @@
 > (groups) — are documented separately; this doc covers the remaining
 > per-type fields that did not fit in either.
 
+## Native PPTX parts
+
+`convert` writes a `pptxParts` reference and stores the source OPC parts in the
+project's `pptx-parts/` directory. Keep that directory with the PPTD and
+media files. `build` preserves the source parts and applies supported PPTD
+edits to the corresponding drawing IDs (`pptxShapeId`). This retains
+native charts, animation timing, slide transitions, group structure, master
+inheritance and hyperlinks when editing other content.
+
+Imported notes are exposed as `Page.notes` and can be edited when the
+source slide has a notes part. The native writer supports drawing edits,
+removal of unreferenced drawings, appending top-level drawings, and
+reordering or removing existing pages. New page files, theme/layout
+definition changes, native animation changes and some group edits require
+direct OOXML editing or a canonical PPTD rebuild. To choose the canonical
+renderer explicitly, remove the `pptxParts` field. That renderer uses the
+features described below.
+
 ## 1. Shared types
 
 ### `Border`

@@ -1,6 +1,6 @@
 [package]
 name = "slideforge"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Edit and build PPTX presentations from the PPTD language"
@@ -20,6 +20,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # forward XML is still emitted through the hand-rolled builder in `pptx::xml`.
 xmltree = "0.11"
 sha2 = "0.11.0"
+roxmltree = "0.21.1"
 
 [profile.release]
 lto = "thin"

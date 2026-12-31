@@ -91,12 +91,17 @@ impl<'a> PptxWriter<'a> {
             return Err(Error::Validation(issue.to_string()));
         }
 
-        let (mut entries, media_extensions) = self.collect_entries()?;
-        let content_types = content_types_xml(&entries, &media_extensions);
-        entries.insert(
-            0,
-            PackageEntry::opaque("[Content_Types].xml", content_types.into_bytes()),
-        );
+        let entries = if let Some(store) = &self.project.presentation.pptx_parts {
+            super::native::build(self.project, store)?
+        } else {
+            let (mut entries, media_extensions) = self.collect_entries()?;
+            let content_types = content_types_xml(&entries, &media_extensions);
+            entries.insert(
+                0,
+                PackageEntry::opaque("[Content_Types].xml", content_types),
+            );
+            entries
+        };
 
         let file = fs::File::create(output).map_err(|source| Error::Io {
             path: output.to_path_buf(),
@@ -651,7 +656,7 @@ fn slide_layout_xml() -> String {
 /// Media sources referenced by a fill (its image, if any) plus a set of
 /// elements (their `Image`s), in order, deduplicated. Used to register a
 /// slide's or layout's own media for relationship ids.
-fn collect_media_from(
+pub(super) fn collect_media_from(
     background: Option<&crate::pptd::shared::Fill>,
     elements: &[Element],
     theme: Option<&Theme>,

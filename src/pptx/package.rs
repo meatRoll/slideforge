@@ -17,6 +17,7 @@ pub enum ContentType {
     CoreProperties,
     ImagePng,
     ImageJpeg,
+    ImageGif,
 }
 
 impl ContentType {
@@ -44,6 +45,7 @@ impl ContentType {
             }
             ContentType::ImagePng => "image/png",
             ContentType::ImageJpeg => "image/jpeg",
+            ContentType::ImageGif => "image/gif",
         }
     }
 }

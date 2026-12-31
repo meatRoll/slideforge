@@ -14,10 +14,9 @@
 //! * native tables (`p:graphicFrame` + `a:tbl`) with merges and direct cell formatting;
 //! * solid / gradient fills, borders, theme colors, page backgrounds.
 //!
-//! Constructs the downstream pipeline cannot represent are **not silently
-//! dropped**: they are reported in [`ConvertReport::skipped`] with the slide
-//! number, element name and reason (charts, unsupported image fills, unusual
-//! geometry or transforms…).
+//! Native package parts retain the original OOXML. When a drawing has no
+//! typed PPTD mapping, [`ConvertReport::skipped`] identifies the drawing
+//! retained outside that model.
 //!
 //! [`crate::hash`] bookkeeping is built in: `convert` compares the source
 //! `.pptx` hash against the `.sync.hash` records in the output directory and
@@ -93,7 +92,7 @@ pub struct ConvertReport {
     pub element_count: usize,
     /// Media files copied into `media/`.
     pub media_count: usize,
-    /// Unsupported constructs (honest failures, never silent).
+    /// Constructs kept in the native package that have no typed PPTD mapping.
     pub skipped: Vec<Skipped>,
     /// SHA-256 of the source `.pptx`, also recorded in the `.sync.hash`
     /// sidecar. `None` only when a stored hash matched and nothing was
@@ -222,6 +221,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
     // Media are collected during element extraction and copied once.
     let mut media: BTreeMap<String, String> = BTreeMap::new(); // part path -> basename
     let mut pages = Vec::with_capacity(slide_parts.len());
+    let mut baseline_pages = Vec::with_capacity(slide_parts.len());
     let mut skipped = Vec::new();
     let mut element_count = 0usize;
     // SlideForge layout extension: one `LayoutDef` per source slideLayout,
@@ -369,6 +369,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
         fs::write(&page_path, yaml)
             .map_err(|e| Error::Invalid(format!("write {}: {e}", page_path.display())))?;
         pages.push(format!("pages/{file_name}"));
+        baseline_pages.push(page);
     }
 
     // Copy referenced media parts once.
@@ -404,6 +405,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
         })
     };
 
+    let page_count = slide_parts.len();
     let presentation = Presentation {
         version: "v2".to_string(),
         title,
@@ -418,8 +420,20 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
         pptx_font_scheme,
         pptx_default_text_style,
         pptx_table_styles,
+        pptx_parts: Some(format!("pptx-parts/{src_hash}")),
         pages,
     };
+    super::native::save(
+        &mut zip,
+        out_dir,
+        super::native::Snapshot {
+            presentation: presentation.clone(),
+            pages: baseline_pages,
+            presentation_part,
+            slides: slide_parts,
+            media,
+        },
+    )?;
     let deck_yaml = serde_yaml::to_string(&presentation)
         .map_err(|e| Error::Invalid(format!("serialize deck: {e}")))?;
     fs::write(out_dir.join("deck.pptd"), deck_yaml)
@@ -434,7 +448,7 @@ pub fn convert_pptx_to_pptd(input: &Path, out_dir: &Path) -> Result<ConvertRepor
     // DROP TABLE-like safety: report the skipped constructs.
     Ok(ConvertReport {
         output_dir: out_dir.to_path_buf(),
-        page_count: slide_parts.len(),
+        page_count,
         element_count,
         media_count,
         skipped,
@@ -500,6 +514,25 @@ impl<'a> PageCtx<'a> {
         });
     }
 
+    fn media_src(&mut self, part: &str) -> String {
+        if let Some(name) = self.media.get(part) {
+            return format!("media/{name}");
+        }
+        let basename = part.rsplit('/').next().unwrap_or(part);
+        let mut name = basename.to_owned();
+        let mut index = 2;
+        while self
+            .media
+            .values()
+            .any(|used| used.eq_ignore_ascii_case(&name))
+        {
+            name = format!("{index}-{basename}");
+            index += 1;
+        }
+        self.media.insert(part.to_owned(), name.clone());
+        format!("media/{name}")
+    }
+
     /// Next group id for the SlideForge group extension
     /// (`grp1`, `grp2`, …; unique within the page).
     fn next_group_id(&mut self) -> String {
@@ -539,7 +572,7 @@ fn root_presentation_part(zip: &mut zip::ZipArchive<fs::File>) -> Result<String>
         let ty = attr(rel, "Type").unwrap_or_default();
         let target = attr(rel, "Target").unwrap_or_default().to_string();
         if ty.ends_with("/officeDocument") {
-            return Ok(target);
+            return Ok(resolve_target("", &target));
         }
     }
     Err(Error::Invalid(
@@ -549,7 +582,10 @@ fn root_presentation_part(zip: &mut zip::ZipArchive<fs::File>) -> Result<String>
 
 /// Resolve a relationship target against the part's directory, yielding an
 /// archive-internal path like `ppt/slides/slide1.xml`.
-fn resolve_target(part: &str, target: &str) -> String {
+pub(super) fn resolve_target(part: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        return target.trim_start_matches('/').to_owned();
+    }
     let dir = match part.rsplit_once('/') {
         Some((dir, _)) => dir,
         None => "",
@@ -570,7 +606,7 @@ fn resolve_target(part: &str, target: &str) -> String {
 
 /// Relationship part path for a main part: `ppt/slides/slide1.xml` →
 /// `ppt/slides/_rels/slide1.xml.rels`.
-fn rels_part(part: &str) -> String {
+pub(super) fn rels_part(part: &str) -> String {
     match part.rsplit_once('/') {
         Some((dir, name)) => format!("{dir}/_rels/{name}.rels"),
         None => format!("_rels/{part}.rels"),
@@ -1401,7 +1437,7 @@ fn read_title(zip: &mut zip::ZipArchive<fs::File>) -> Result<Option<String>> {
 fn extract_slide(
     slide: &XmlEl,
     part: &str,
-    _zip: &mut zip::ZipArchive<fs::File>,
+    zip: &mut zip::ZipArchive<fs::File>,
     ctx: &mut PageCtx<'_>,
     rels: &BTreeMap<String, String>,
 ) -> Result<Page> {
@@ -1415,11 +1451,20 @@ fn extract_slide(
     // live in `Presentation.layouts[ctx.layout_key]`; the build step merges
     // them back when baking (P3 will emit real slideLayout parts). A slide
     // without a layout keeps the resolved fallback (flat, canonical PPTD).
-    let background = if ctx.layout_key.is_some() {
-        bg_fill(slide, ctx.slots)
-    } else {
-        bg_fill(slide, ctx.slots).or_else(|| ctx.fallback_bg.clone())
-    };
+    let background = first(c_sld, "bg")
+        .and_then(|bg| first(bg, "bgPr"))
+        .and_then(|props| table::import_fill(props, rels, ctx, "Slide background"))
+        .or_else(|| bg_fill(slide, ctx.slots))
+        .or_else(|| {
+            ctx.layout_key
+                .is_none()
+                .then(|| ctx.fallback_bg.clone())
+                .flatten()
+        });
+    let notes = first_rels_target(zip, part, "notesSlide")
+        .map(|target| super::native::read_notes(zip, &target))
+        .transpose()?
+        .flatten();
 
     let mut elements = Vec::new();
     for child in sp_tree.children.iter().filter_map(|n| n.as_element()) {
@@ -1432,7 +1477,7 @@ fn extract_slide(
         page_type: None,
         layout: ctx.layout_key.clone(),
         background,
-        notes: None,
+        notes,
         elements,
         animations: None,
         groups: if ctx.groups.is_empty() {
@@ -1458,6 +1503,29 @@ fn layout_rels(zip: &mut zip::ZipArchive<fs::File>, layout_part: &str) -> BTreeM
 
 /// One level of the spTree: dispatch on the element kind and flatten groups.
 fn walk_sp_tree_child(
+    el: &XmlEl,
+    rels: &BTreeMap<String, String>,
+    ctx: &mut PageCtx<'_>,
+    group: Option<&Xform>,
+    group_id: Option<&str>,
+    in_layout: bool,
+    out: &mut Vec<Option<Element>>,
+) -> Result<()> {
+    let start = out.len();
+    dispatch_sp_tree_child(el, rels, ctx, group, group_id, in_layout, out)?;
+    if !in_layout && el.name != "grpSp" {
+        let id = cnv_properties(el)
+            .and_then(|p| attr(p, "id"))
+            .and_then(|id| id.parse().ok());
+        for element in out[start..].iter_mut().flatten() {
+            element.common_mut().pptx_shape_id = id;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sp_tree_child(
     el: &XmlEl,
     rels: &BTreeMap<String, String>,
     ctx: &mut PageCtx<'_>,
@@ -1802,6 +1870,7 @@ fn to_bounds(x: &Xform) -> Bounds {
 fn common(x: &Xform, id: String) -> ElementCommon {
     ElementCommon {
         element_id: id,
+        pptx_shape_id: None,
         bounds: to_bounds(x),
         rotation: x.rot,
         opacity: None,
@@ -1811,15 +1880,17 @@ fn common(x: &Xform, id: String) -> ElementCommon {
     }
 }
 
-/// The first `p:cNvPr` name of an spTree child.
-fn cnv_name(el: &XmlEl) -> Option<String> {
-    let nv = first(el, "nv*Pr").or_else(|| {
-        el.children
-            .iter()
-            .filter_map(|n| n.as_element())
-            .find(|c| c.name.starts_with("nv") && c.name.ends_with("Pr"))
-    })?;
+fn cnv_properties(el: &XmlEl) -> Option<&XmlEl> {
+    let nv = el
+        .children
+        .iter()
+        .filter_map(|n| n.as_element())
+        .find(|c| c.name.starts_with("nv") && c.name.ends_with("Pr"))?;
     first(nv, "cNvPr")
+}
+
+fn cnv_name(el: &XmlEl) -> Option<String> {
+    cnv_properties(el)
         .and_then(|p| attr(p, "name"))
         .map(str::to_string)
 }
@@ -2709,31 +2780,23 @@ fn map_pic(
         return map_media(el, kind, av_el, rels, ctx, group, name, x);
     }
 
-    let (src, _part) = match embed.and_then(|rid| rels.get(rid)) {
+    let src = match embed.and_then(|rid| rels.get(rid)) {
         Some(target) => {
             let ext = target.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif") {
                 ctx.skip(
                     &name,
                     format!("media extension .{ext} is not supported by the builder"),
                 );
                 return None;
             }
-            let basename = target.rsplit('/').next().unwrap_or(target).to_string();
-            // `rels` already holds resolved archive paths (`ppt/media/imageN.png`).
-            let part = target.clone();
-            ctx.media
-                .entry(part.clone())
-                .or_insert_with(|| basename.clone());
-            (format!("media/{basename}"), part)
+            ctx.media_src(target)
         }
         None => {
             ctx.skip(&name, "picture without r:embed");
             return None;
         }
     };
-    let _ = _part;
-
     // srcRect → fit mode approximation (exact for full-bleed stretch).
     let (fit, crop) = src_rect_fit(blip_fill, ctx);
     let id = ctx.unique_id(&name, "image");
@@ -2762,8 +2825,8 @@ fn map_pic(
         crop_shape,
         fit,
         crop,
-        border: None,
-        shadow: None,
+        border: border_from_el(el, ctx.slots),
+        shadow: shadow_from(sp_pr, ctx.slots),
         soft_edge,
     }))
 }
@@ -2804,9 +2867,7 @@ fn map_media(
         );
         return None;
     }
-    let basename = target.rsplit('/').next().unwrap_or(target).to_string();
-    let part = target.clone();
-    ctx.media.entry(part).or_insert_with(|| basename.clone());
+    let src = ctx.media_src(target);
 
     // Poster frame: the pic's blip r:embed (kept as-is; png/jpg only).
     let poster = first(el, "blipFill")
@@ -2814,16 +2875,12 @@ fn map_media(
         .and_then(|b| attr(b, "embed"))
         .and_then(|rid| rels.get(rid))
         .cloned();
-    let poster = poster.map(|part| {
-        let basename = part.rsplit('/').next().unwrap_or(&part).to_string();
-        ctx.media.entry(part).or_insert_with(|| basename.clone());
-        format!("media/{basename}")
-    });
+    let poster = poster.map(|part| ctx.media_src(&part));
 
     let id = ctx.unique_id(&name, kind);
     let media = Media {
         common: common(&x, id),
-        src: format!("media/{basename}"),
+        src,
         poster,
     };
     Some(if kind == "video" {

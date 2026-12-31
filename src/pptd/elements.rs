@@ -21,6 +21,9 @@ use super::theme::TableStyleRef;
 pub struct ElementCommon {
     /// Unique element id within the page.
     pub element_id: String,
+    /// Source drawing ID linking this element to the native slide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_shape_id: Option<u32>,
     /// Position and size `[x, y, width, height]` in px.
     pub bounds: Bounds,
     /// Clockwise rotation in degrees.

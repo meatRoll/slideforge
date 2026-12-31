@@ -40,6 +40,9 @@ pub struct Presentation {
     /// Source OOXML table style catalogue and its default style ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pptx_table_styles: Option<String>,
+    /// Project-relative directory holding the imported native OOXML parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pptx_parts: Option<String>,
     /// Relative paths to the page files, e.g. `pages/1_cover.page`.
     pub pages: Vec<String>,
 }

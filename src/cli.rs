@@ -100,18 +100,18 @@ fn run_convert(input: &Path, out_dir: &Path) -> i32 {
                 report.page_count, report.element_count, report.media_count
             );
             if report.skipped.is_empty() {
-                println!("  no unsupported constructs");
+                println!("  native OOXML parts retained");
             } else {
                 let mut by_reason = BTreeMap::<String, usize>::new();
                 for skip in &report.skipped {
                     *by_reason.entry(skip.reason.clone()).or_default() += 1;
                     eprintln!(
-                        "  skipped: page {} `{}` — {}",
+                        "  preserved in native OOXML: page {} `{}` — {}",
                         skip.page, skip.name, skip.reason
                     );
                 }
                 let total: usize = report.skipped.len();
-                println!("  {total} unsupported construct(s):");
+                println!("  {total} construct(s) retained outside the typed PPTD model:");
                 for (reason, count) in &by_reason {
                     println!("    - {count}x {reason}");
                 }
